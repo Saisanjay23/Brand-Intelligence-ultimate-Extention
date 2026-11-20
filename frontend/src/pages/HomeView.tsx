@@ -648,10 +648,10 @@ function RuleBasedGeneratorModal({
 
                 const appliesToLabel =
                   rule.appliesTo === "names" ? "Individual" :
-                  rule.appliesTo === "domain" ? "Domain" : "Both";
+                    rule.appliesTo === "domain" ? "Domain" : "Both";
                 const appliesToColor =
                   rule.appliesTo === "names" ? "var(--cyan)" :
-                  rule.appliesTo === "domain" ? "var(--purple)" : "var(--text-dim)";
+                    rule.appliesTo === "domain" ? "var(--purple)" : "var(--text-dim)";
 
                 return (
                   <div
@@ -964,8 +964,8 @@ function KeywordGroupEditor({
       if (cTrimmed) {
         toast.error(
           "The main keyword contains a list separator (, : -> =>), so it is read as a bulk list " +
-            "and the permutations box would be ignored. Put the permutations inside the main " +
-            'keyword box (e.g. "Name: perm1, perm2"), or remove the separator.',
+          "and the permutations box would be ignored. Put the permutations inside the main " +
+          'keyword box (e.g. "Name: perm1, perm2"), or remove the separator.',
           { duration: 8000 },
         );
         return;
@@ -2014,7 +2014,7 @@ export function HomeView({
 
   const discardNewClient = async () => {
     if (!isBlankDraft(formDraft) &&
-        !(await confirmAction("Discard this new client? Everything typed into the form will be lost."))) {
+      !(await confirmAction("Discard this new client? Everything typed into the form will be lost."))) {
       return false;
     }
     clearDraft("new");
@@ -2084,9 +2084,9 @@ export function HomeView({
   const cloneClient = async (c: Client) => {
     const pending = loadDraft("new");
     if (pending && !isBlankDraft(pending) &&
-        !(await confirmAction(
-          `You have an unfinished new client "${pending.name || pending.id || "untitled"}". Replace it with a copy of "${c.name || c.client_id}"?`,
-        ))) {
+      !(await confirmAction(
+        `You have an unfinished new client "${pending.name || pending.id || "untitled"}". Replace it with a copy of "${c.name || c.client_id}"?`,
+      ))) {
       return;
     }
     switchToCreate({ restore: false });
@@ -2151,7 +2151,13 @@ export function HomeView({
     });
   }, [activeIndividualCount, activeDomainCount]);
 
+  // Synchronous guard: `saving` state only blocks after a re-render, so two
+  // clicks in the same frame could fire two API calls. This ref is set
+  // before the first await, so the second click's check sees it immediately.
+  const savingRef = useRef(false);
+
   const saveConfig = async (): Promise<Client | null> => {
+    if (savingRef.current) return null;
     const id = idInput.trim();
     const name = nameInput.trim() || id;
     // An EDIT is "the analyst had this client open and pressed save". Any
@@ -2159,9 +2165,10 @@ export function HomeView({
     // by the server rather than overwriting whoever is already there.
     const editingExisting = activeClient?.client_id === id;
     if (!id) {
-      onError("Enter an org id first.");
+      toast.error("Enter an org id first.");
       return null;
     }
+    savingRef.current = true;
     setSaving(true);
     setSaved(false);
     try {
@@ -2210,11 +2217,11 @@ export function HomeView({
         await refreshDirectory({ afterWrite: true });
         const server = findClient(id);
         if (server && !sameSavedClient(server, activeClient) &&
-            !(await confirmAction(
-              `"${server.name || id}" was changed by someone else since you opened it. Saving now ` +
-                "REPLACES their saved keywords, caps and details with what is on this screen. " +
-                "Save anyway? (Cancel, then Discard Changes, to load their version instead.)",
-            ))) {
+          !(await confirmAction(
+            `"${server.name || id}" was changed by someone else since you opened it. Saving now ` +
+            "REPLACES their saved keywords, caps and details with what is on this screen. " +
+            "Save anyway? (Cancel, then Discard Changes, to load their version instead.)",
+          ))) {
           return null;
         }
       }
@@ -2242,15 +2249,17 @@ export function HomeView({
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
       toast.success(
-        editingExisting ? `Client "${client.name}" updated.` : `Client "${client.name}" created.`,
-        { icon: "💾" },
+        editingExisting ? `Client "${client.name}" saved successfully!` : `Client "${client.name}" created successfully!`,
+        { icon: "✅", duration: 4000 },
       );
-      refreshClients();
       return client;
     } catch (e) {
-      onError((e as Error).message);
+      const msg = (e as Error).message || "Failed to save client";
+      onError(msg);
+      toast.error(msg, { duration: 5000 });
       return null;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -2359,10 +2368,10 @@ export function HomeView({
     if (unsaved.length) {
       onError(
         `You have unsaved ${unsaved.join(" and ")} changes. Discover searches what is saved, ` +
-          "so save them first (Save Keyword Changes / Save Scrape Limits)." +
-          (changedElsewhere
-            ? " Note: this client was also changed by someone else since you opened it."
-            : ""));
+        "so save them first (Save Keyword Changes / Save Scrape Limits)." +
+        (changedElsewhere
+          ? " Note: this client was also changed by someone else since you opened it."
+          : ""));
       return;
     }
     if (changedElsewhere) {
@@ -2370,7 +2379,7 @@ export function HomeView({
       // this copy; say so, rather than sweep a list the screen did not show.
       toast(
         `"${saved.name || saved.client_id}" was updated by someone else since you opened it -- ` +
-          "this sweep uses the latest saved keywords and caps, now shown on screen.",
+        "this sweep uses the latest saved keywords and caps, now shown on screen.",
         { icon: "🔄", duration: 8000 },
       );
     }
@@ -2489,7 +2498,7 @@ export function HomeView({
       if (res.skipped.length) {
         onError(
           `Analysis did not include ${res.skipped.length} item(s): ` +
-            res.skipped.map((s) => `${s.value} (${s.reason})`).join(", "),
+          res.skipped.map((s) => `${s.value} (${s.reason})`).join(", "),
         );
       }
     } catch (e) {
@@ -3015,8 +3024,8 @@ export function HomeView({
                         p.session_state === "ready"
                           ? "ready"
                           : p.session_state === "incomplete"
-                          ? "warn"
-                          : "error";
+                            ? "warn"
+                            : "error";
                       return (
                         <button
                           key={p.platform}
