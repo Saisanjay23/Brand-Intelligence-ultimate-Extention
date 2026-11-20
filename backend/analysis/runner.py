@@ -289,6 +289,19 @@ async def _bounded(coro, what: str):
 NOT_ANALYSED_CANCELLED = "cancelled -- not analysed"
 
 
+def _read_nothing(row: Row) -> bool:
+    """True when a visit came back without a single profile field -- judged
+    on the row ITSELF, before discovery's stored values are merged in, so a
+    throttled visit cannot borrow yesterday's data and pass as a reading."""
+    return not (
+        row.profile_name or row.bio or row.location
+        or row.last_post_iso or row.created_iso or row.profile_pic_url
+        or row.followers_exact or row.posts_seen
+        or row.followers is not None or row.friends is not None
+        or row.verified is not None or row.has_custom_pic is not None
+    )
+
+
 def _mark_not_analysed(it: "AnalysisItem", why: str = NOT_ANALYSED_CANCELLED) -> None:
     it.status = "error"
     it.error = why
@@ -541,6 +554,13 @@ def _dedupe_key(platform: str, url: str, entity_id: str = "") -> str:
         return f"telegram:{low[2:] if low.startswith('/s/') else low}"
     if platform == "youtube":
         return f"youtube:{path.lower() if path.startswith('/@') else path}"
+    if platform in ("tiktok", "threads"):
+        # `/@foo` and `/@foo/video/123` (or `/@foo/post/...`) are one
+        # account: both are analysed as the profile and saved under one
+        # result, so two items for them only raced each other (2026-11-20).
+        handle = next((s for s in path.split("/") if s.startswith("@")), "")
+        if handle:
+            return f"{platform}:/{handle.lower()}"
     # twitter, instagram, tiktok, threads: handles are case-insensitive
     return f"{platform}:{path.lower()}"
 
@@ -1767,7 +1787,14 @@ class AnalysisRunner:
         # a single unbroken burst on that account. Waited out here, BEFORE a
         # worker slot or a browser is taken, so nothing sits idle on
         # instagram.com meanwhile; cut short by Stop.
-        await _rest_after_recent_use(platform_id, session_item, job, label)
+        try:
+            await _rest_after_recent_use(platform_id, session_item, job, label)
+        except BaseException:
+            # A hard stop landing in the rest used to unwind past the claim
+            # (the release below is further down), leaving the account held
+            # until the lease reaper noticed (2026-11-20).
+            sessions_engine.release_claim(platform_id, session_id)
+            raise
 
         # Ceilinged process-wide, not per-platform -- see `_worker_semaphore`.
         try:
@@ -2118,6 +2145,14 @@ class AnalysisRunner:
                 row.note(f"timed out after {bound:.0f}s -- the page never finished loading, "
                          f"so this profile was not analysed")
             it.duration_seconds = round(time.time() - t0, 2)
+            if job.cancel.is_set() and row.status in ("PARTIAL", "ERROR"):
+                # CUT SHORT BY THE STOP (2026-11-20). X and Facebook hand back
+                # whatever they had read when the cancel landed, as PARTIAL;
+                # saved, that was a half-read profile filed "done" over any
+                # earlier full reading. It is the same as never reached:
+                # marked, not counted, not saved.
+                _mark_not_analysed(it)
+                return False
             await self._populate(job, it, row, known)
             # SAVED HERE, NOT INSIDE _populate. `_populate` is a pure
             # mapping step -- row in, item fields out -- and is called
@@ -2159,9 +2194,15 @@ class AnalysisRunner:
                         f"[{platform_id}] anonymous visit to {it.url} read as {reason!r} "
                         f"({row.status}) -- recorded on the row; there is no session to fail")
                 elif reason:
+                    # THE PLATFORM'S OWN WAIT, WHEN IT GAVE ONE (2026-11-20).
+                    # Discovery already passed a Telegram FloodWait's length;
+                    # analysis dropped it, so the account came back after the
+                    # generic 15-minute step and walked into the same wait.
+                    wait_s = float(getattr(row, "retry_after_s", 0) or 0)
+                    extra = {"rate_limited_until": time.time() + wait_s} if wait_s > 0 else {}
                     await sessions_engine.mark_session_failed(
                         platform_id, session_item.get("id", ""), reason,
-                        detail=row.notes or row.status)
+                        detail=row.notes or row.status, **extra)
                     fatal = True
                 elif row.status == "ERROR" and _browser_gone(row.notes or ""):
                     fatal = True
@@ -2208,6 +2249,15 @@ class AnalysisRunner:
         it.status = "done" if row.status in ("OK", "PARTIAL") else "error"
         if it.status == "error":
             it.error = row.status
+        elif row.status == "PARTIAL" and _read_nothing(row):
+            # A PARTIAL VISIT THAT READ NOTHING IS NOT A RESULT (2026-11-20).
+            # Instagram's try-again-later page, a Threads/TikTok payload that
+            # never arrived, a Stop mid-visit: every one came back PARTIAL
+            # with no field read, and was filed "done" -- an unread profile
+            # shown as analysed, scored on blanks. It is now an error that
+            # says so, which also leaves it retryable.
+            it.status = "error"
+            it.error = "not analysed -- the visit read no profile data"
         it.analysed_at = datetime.now(timezone.utc).isoformat()
         # THE SCRAPED DISPLAY NAME, AND NOTHING ELSE YET. This used to be
         # `row.profile_name or it.entity_id`, and that one `or` caused the
@@ -2241,6 +2291,12 @@ class AnalysisRunner:
         # UI. `entity_id` itself is untouched, so the profile's identity
         # and its deduplication are unaffected.
         if row.canonical_url and row.canonical_url != it.url:
+            # THE SEED FOLLOWS THE URL (2026-11-20). A CHECKPOINT row still
+            # carries its canonical URL, so a re-queued item came back keyed
+            # by the new URL, missed `seed_by_url`, and its retry lost
+            # discovery's keyword and stored fields.
+            if known and row.canonical_url not in job.seed_by_url:
+                job.seed_by_url[row.canonical_url] = known
             it.url = row.canonical_url
         it.profile_name = row.profile_name
         it.followers = row.followers
@@ -2456,6 +2512,10 @@ class AnalysisRunner:
         try:
             await results_db.save(
                 it.to_dict(), job_id=job.id, org_id=job.org_id, screenshot=screenshot,
+                # GONE is a finding about the profile and does replace an
+                # older reading; every other error is a failure of ours.
+                not_a_reading=(it.status == "error" and it.row_status != "GONE"
+                               and it.error != "GONE"),
             )
         except Exception as e:
             log.warning(

@@ -334,6 +334,9 @@ class Scraper:
             row.note(str(e))
             if isinstance(e, FloodWait):
                 governor_for("telegram").record(Signal(THROTTLED, f"FloodWait {e.seconds}s"))
+                # Carried to the runner so the account rests as long as
+                # Telegram asked, not the generic first-step cooldown.
+                row.retry_after_s = float(getattr(e, "seconds", 0) or 0)
             else:
                 governor_for("telegram").record(Signal(CHALLENGED, "PEER_FLOOD (account limited)"))
             return row

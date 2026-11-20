@@ -714,7 +714,9 @@ async def check_session_alive(
 #                    A sample too long to be a legal handle (>15 chars)
 #                    answers 200 and is correctly not settled.
 #
-#   instagram        THE PAGE ALONE, because the status carries nothing --
+#   instagram        NO LONGER USED (2026-11-20) -- see the table below for
+#                    why. What was measured, kept for the record:
+#                    THE PAGE ALONE, because the status carries nothing --
 #                    200 for a missing handle AND 200 for a live one. What
 #                    separates them is Instagram's own error-page React root,
 #                    `PolarisErrorRoot`, present on 3/3 missing profiles and
@@ -768,11 +770,13 @@ _DEATH_SIGNALS: dict[str, _DeathSignal] = {
         require_both=True,
         probe_bytes=64 * 1024,          # markers land at ~600 B and ~3.4 KB
     ),
-    "instagram": _DeathSignal(
-        dead_markers=(b"PolarisErrorRoot",),
-        alive_markers=(b'property="og:description"',),
-        probe_bytes=512 * 1024,         # error marker lands at ~312 KB
-    ),
+    # INSTAGRAM REMOVED 2026-11-20. Its error page (`PolarisErrorRoot`, no
+    # og:description) is what a logged-out visitor gets for a REMOVED profile
+    # and ALSO for one merely hidden from logged-out visitors -- the no-login
+    # analysis engine learned that on 2026-11-17 and refuses to call it GONE
+    # (NL_ERROR_PAGE). This pre-flight is logged out too, so it was settling
+    # live, possibly-impersonating accounts as "gone" with no visit and no
+    # screenshot. They now get the real visit, which can tell the two apart.
 }
 
 

@@ -80,6 +80,10 @@ class Row:
     # shared/diagnostics.py::where). Diagnostic only -- never stored as a field
     # of the profile, read by the failure alert.
     where: str = ""
+    # How long the platform itself said to wait before trying again (a
+    # Telegram FloodWait's seconds). 0 = it did not say. Diagnostic only, read
+    # by the analysis runner so the account rests for exactly that long.
+    retry_after_s: float = 0.0
     notes: str = ""
     name_score: int = 0
     src: dict[str, str] = field(default_factory=dict)  # field -> where it came from

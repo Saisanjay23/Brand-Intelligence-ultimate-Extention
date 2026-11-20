@@ -299,23 +299,30 @@ async def test_a_404_without_the_platforms_own_wording_settles_nothing():
 
 
 @pytest.mark.asyncio
-async def test_instagram_is_settled_by_its_error_page_because_the_status_says_nothing():
-    """Instagram answers 200 for a missing handle and 200 for a live one, so
-    the status is no help at all. Its own error-page root is."""
+async def test_instagram_error_page_is_never_settled_as_gone_by_preflight():
+    """Logged out, Instagram serves the same error page for a REMOVED profile
+    and for one hidden from logged-out visitors (see the no-login engine's
+    NL_ERROR_PAGE). Pre-flight is logged out, so it must not decide: the URL
+    goes to the real visit, and no request is spent."""
     fetch = AsyncMock(return_value=_resp(200, body=_IG_GONE_PAGE))
     with patch.object(fast_http, "fetch", fetch), \
          patch.object(fast_http, "available", return_value=True):
         res = await fast_http.preflight_url_status(
             "https://www.instagram.com/nobody_77412/", "instagram")
-    assert res.is_dead is True
-    assert res.status_code == 200
+    assert res.is_dead is False
+    assert fast_http.preflight_supported("instagram") is False
+    fetch.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_real_profile_content_vetoes_a_death_marker_outright():
+async def test_real_profile_content_vetoes_a_death_marker_outright(monkeypatch):
     """The veto is ordered first on purpose. If a page ever carried both --
     a partial render, a marker that turns up somewhere unexpected -- the
     safe reading is the one that does not condemn a live account."""
+    monkeypatch.setitem(fast_http._DEATH_SIGNALS, "instagram", fast_http._DeathSignal(
+        dead_markers=(b"PolarisErrorRoot",),
+        alive_markers=(b'property="og:description"',),
+    ))
     fetch = AsyncMock(return_value=_resp(200, body=_IG_LIVE_PAGE + _IG_GONE_PAGE))
     with patch.object(fast_http, "fetch", fetch), \
          patch.object(fast_http, "available", return_value=True):

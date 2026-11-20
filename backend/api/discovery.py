@@ -1054,7 +1054,10 @@ async def _validated_docs_one(group_id: str, platform: Optional[str], budget: in
             phase=profiles_db.PHASE_DISCOVERY, limit=MAX_LIMIT, offset=offset,
             include_held=True, with_counts=False,
         )
-        docs_out.extend(d for d in docs if d.get("url"))
+        # URL-less docs are KEPT (2026-11-20): dropping them here made them
+        # vanish with nothing said, while `_validated_total` still counted
+        # them. `analyse_validated` names them as skipped instead.
+        docs_out.extend(docs)
         offset += len(docs)
         if offset >= total or not docs:
             break
@@ -1199,7 +1202,7 @@ async def analyse_validated(body: AnalyseValidated) -> StartAnalysisAccepted:
         ids = list(dict.fromkeys(i for i in body.ids if i))
         docs = await profiles_db.get_by_ids(body.group_id, ids)
         ineligible = [d for d in docs if d.get("status") != "approved"]
-        eligible = [d for d in docs if d.get("status") == "approved" and d.get("url")]
+        eligible = [d for d in docs if d.get("status") == "approved"]
         missing = len(ids) - len(docs)
         skipped = [
             SkippedInput(value=str(d.get("id", "")), reason=f"status is {d.get('status')!r}, not validated")
@@ -1239,9 +1242,25 @@ async def analyse_validated(body: AnalyseValidated) -> StartAnalysisAccepted:
                            f"this call always takes the first {_MAX_VALIDATED_PER_ANALYSE}, so "
                            f"narrow the platforms or use Analyse Selected for the rest"))
 
+    # A VALIDATED PROFILE WITH NO URL cannot be visited, and used to vanish
+    # from both paths without a word (2026-11-20). Named instead.
+    no_url = [d for d in eligible if not str(d.get("url") or "").strip()]
+    eligible = [d for d in eligible if str(d.get("url") or "").strip()]
+    if no_url:
+        skipped.append(SkippedInput(
+            value=", ".join(str(d.get("id") or "?") for d in no_url[:20])
+                  + (" ..." if len(no_url) > 20 else ""),
+            reason=f"{len(no_url)} validated profile(s) have no URL on record, "
+                   f"so there is nothing to visit"))
+
     urls = [d["url"] for d in eligible]
     seed_by_url = {d["url"]: _seed_from_doc(d) for d in eligible}
 
+    if not urls and no_url:
+        raise ValidationError(
+            f"none of the selected validated profiles can be analysed -- "
+            f"{len(no_url)} of them have no URL on record"
+        )
     if not urls:
         raise ValidationError(
             "no validated profiles to analyse -- validate some with "

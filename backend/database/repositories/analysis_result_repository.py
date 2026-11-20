@@ -141,8 +141,13 @@ def _clean(doc: dict) -> dict:
 async def save(
     item: dict, *, job_id: str = "", org_id: str = "",
     screenshot: Optional[bytes] = None,
+    not_a_reading: bool = False,
 ) -> str:
     """Persist one analysed profile for `RETENTION_HOURS`. Returns its id.
+
+    `not_a_reading`: this item is a failure that says nothing about the
+    profile (timeout, checkpoint, no session) -- it is saved only when there
+    is no good reading of the same profile to keep. See below.
 
     `item` is an `AnalysisItem.to_dict()` -- the exact shape the frontend
     already renders, stored verbatim so a saved row and a live one are the
@@ -177,7 +182,34 @@ async def save(
         "has_screenshot": False,
     }
 
+    if not_a_reading:
+        # A FAILED VISIT NEVER REPLACES A GOOD READING (2026-11-20). A
+        # timeout, a checkpoint or "no healthy session" used to
+        # `replace_one` over a profile analysed fine an hour earlier, so the
+        # analyst lost the reading and its screenshot to a non-result. The
+        # good row stays as it was (and keeps its own expiry, since that is
+        # when it was read); the failed attempt is noted on it.
+        kept = await db()[RESULTS].update_one(
+            {"_id": rid, "status": "done", **_live()},
+            {"$set": {"last_failed_attempt": {
+                "error": str(item.get("error") or ""),
+                "at": item.get("analysed_at") or now.isoformat(),
+                "job_id": job_id,
+            }}},
+        )
+        if kept.matched_count:
+            log.info(f"analysis of {url} failed ({item.get('error')}) -- the earlier "
+                     f"good reading was kept rather than replaced")
+            return rid
+
     await db()[RESULTS].replace_one({"_id": rid}, doc, upsert=True)
+    if not screenshot:
+        # The previous reading's image must not outlive its row and be
+        # mistaken for this one's evidence.
+        try:
+            await db()[SCREENSHOTS].delete_one({"_id": rid})
+        except Exception as e:                         # noqa: BLE001
+            log.warning(f"could not drop the old screenshot for {url}: {type(e).__name__}: {e}")
 
     if screenshot:
         if len(screenshot) > MAX_SCREENSHOT_BYTES:

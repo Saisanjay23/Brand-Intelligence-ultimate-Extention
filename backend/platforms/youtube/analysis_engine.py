@@ -54,6 +54,13 @@ def normalize_url(url: str) -> str:
     if p is None:
         return ""
     host = normalized_host(p)
+    if host.removeprefix("www.") == "youtu.be":
+        # A SHORT LINK IS ALWAYS A VIDEO (2026-11-20). Collapsed to
+        # www.youtube.com/<videoId>, the id read as a channel handle: a
+        # wasted ~100-unit search, then "no such channel -- may already be
+        # taken down" for a link that was never a channel. Kept on its own
+        # host so `channel_ref` can say it is not one.
+        return f"https://youtu.be{p.path.rstrip('/')}"
     if "youtu" in host:
         host = "www.youtube.com"
     return f"https://{host}{p.path.rstrip('/')}"
@@ -77,7 +84,7 @@ def channel_ref(url: str) -> tuple[str, str]:
     api.channel_by_handle()."""
     p = urlparse(normalize_url(url))
     seg = [unquote(s) for s in p.path.split("/") if s]
-    if not seg:
+    if not seg or normalized_host(p) == "youtu.be":
         return "", ""
     if seg[0] == "channel" and len(seg) > 1:
         return "id", seg[1]

@@ -467,9 +467,12 @@ async def test_with_the_pre_flight_off_every_url_still_gets_a_real_visit():
 
 @pytest.mark.asyncio
 async def test_each_platform_is_judged_on_its_own_pre_flight_answers():
-    """Two platforms in one batch must not share a verdict: Instagram going
-    quiet cannot hold back X's settled rows, and X's 404s cannot settle
-    anything on Instagram."""
+    """Two platforms in one batch must not share a verdict: X's 404s cannot
+    settle anything on Instagram.
+
+    Instagram itself is no longer pre-flighted at all (2026-11-20, see
+    fast_http._DEATH_SIGNALS): even a "dead" answer for it settles nothing,
+    and both its URLs keep their real visit."""
     from backend.analysis.runner import AnalysisRunner
 
     job, by_platform = _job_with([
@@ -490,12 +493,13 @@ async def test_each_platform_is_judged_on_its_own_pre_flight_answers():
          patch("backend.analysis.runner.results_db.save", AsyncMock()):
         settled = await AnalysisRunner()._preflight(job, by_platform)
 
-    assert settled == 2
+    assert settled == 1
     assert [i.url for i in by_platform["twitter"]] == ["https://x.com/alive_a"]
-    assert [i.url for i in by_platform["instagram"]] == ["https://www.instagram.com/alive_b/"]
-    assert job.completed == 2
+    assert [i.url for i in by_platform["instagram"]] == [
+        "https://www.instagram.com/gone_b/", "https://www.instagram.com/alive_b/"]
+    assert job.completed == 1
     assert job.platform_progress["twitter"]["completed"] == 1
-    assert job.platform_progress["instagram"]["completed"] == 1
+    assert job.platform_progress.get("instagram", {}).get("completed", 0) == 0
 
 
 # ------------------------------------------------- the periodic pool probe
