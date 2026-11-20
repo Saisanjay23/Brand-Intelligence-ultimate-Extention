@@ -77,13 +77,16 @@ class FakeLedger:
     def _key(platform: str, tab: str, kw_type: str, search: str) -> tuple:
         return (platform, tab, kw_type, (search or "").strip().lower())
 
-    async def plan(self, group_id, job_id, platform, tabs, plans):
+    async def plan(self, group_id, job_id, platform, tabs, plans, fresh=False):
         self.calls.append(f"plan:{platform}")
         for p in plans:
             for tab in tabs:
                 key = self._key(platform, tab, p.kw_type, p.search)
                 self.planned.add(key)
-                self.state.setdefault(key, ("", ""))
+                if fresh:
+                    self.state[key] = ("", "")
+                else:
+                    self.state.setdefault(key, ("", ""))
         return len(self.planned)
 
     async def record(self, group_id, job_id, platform, tab, kw_type, search,
@@ -486,12 +489,12 @@ class TestASkippedPlatformTakesEveryKeywordWithIt:
         runner = R.DiscoveryRunner()
 
         async def _no_client(group_id):
-            return None
+            return None, None          # no such client: an ad-hoc sweep
 
         async def _readiness(only=None):
             return [], {"facebook": "no usable session -- add cookies under /sessions"}
 
-        monkeypatch.setattr(runner, "_client", _no_client)
+        monkeypatch.setattr(runner, "_client_read", _no_client)
         monkeypatch.setattr(runner, "platform_readiness", _readiness)
 
         job, skipped = await runner.start(

@@ -294,12 +294,12 @@ class TestTheJobsSendTheirOwnReports:
         runner = R.DiscoveryRunner()
 
         async def _no_client(group_id):
-            return None
+            return None, None          # no such client: an ad-hoc sweep
 
         async def _readiness(only=None):
             return [], {"facebook": "no usable session"}
 
-        monkeypatch.setattr(runner, "_client", _no_client)
+        monkeypatch.setattr(runner, "_client_read", _no_client)
         monkeypatch.setattr(runner, "platform_readiness", _readiness)
         job, _ = await runner.start(group_id="c1", individual_keywords=["kw"],
                                     domain_keywords=[])
@@ -329,7 +329,7 @@ class TestTheJobsSendTheirOwnReports:
         monkeypatch.setattr(FA, "notify_discovery", _notify)
 
         async def _no_client(group_id):
-            return None
+            return None, None          # no such client: an ad-hoc sweep
 
         async def _readiness(only=None):
             return ["twitter"], {}
@@ -344,7 +344,7 @@ class TestTheJobsSendTheirOwnReports:
         for notify in (True, False):
             sent.clear()
             runner = R.DiscoveryRunner()
-            monkeypatch.setattr(runner, "_client", _no_client)
+            monkeypatch.setattr(runner, "_client_read", _no_client)
             monkeypatch.setattr(runner, "platform_readiness", _readiness)
             monkeypatch.setattr(runner, "_sweep_platform", _sweep_platform)
             monkeypatch.setattr(runner, "_maybe_report", _noop)

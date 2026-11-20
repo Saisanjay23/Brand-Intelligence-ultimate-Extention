@@ -15,6 +15,7 @@ fetch all available profiles for the keyword while respecting rate limits.
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
 import json
 import random
@@ -712,6 +713,35 @@ PROFILE_INFO_API = "https://i.instagram.com/api/v1/users/web_profile_info/?usern
 # buys nothing measured; the old build is not what would break this.
 MOBILE_UA = "Instagram 219.0.0.12.117 Android (29/10; 480dpi; 1080x2151; OnePlus; GM1913; OnePlus7Pro; qcom; en_US; 314660328)"
 
+# ONE PHONE PER ACCOUNT, NOT ONE PHONE FOR EVERY ACCOUNT (added 2026-11-18).
+# Every pooled account used to claim the identical device from one IP -- a
+# cluster marker on its own. Each account now gets a device from this list,
+# chosen by a stable hash of its Instagram user id, so the SAME account is
+# always the same phone (a device that changes between runs is a signal too)
+# and different accounts differ. Only the device part varies: the app build
+# and version code stay the pair measured live above. The first entry is the
+# original string, so an account it hashes to sees no change at all.
+_APP_PREFIX = "Instagram 219.0.0.12.117 Android "
+_APP_SUFFIX = "; en_US; 314660328)"
+APP_DEVICES = (
+    "(29/10; 480dpi; 1080x2151; OnePlus; GM1913; OnePlus7Pro; qcom",
+    "(30/11; 420dpi; 1080x2186; samsung; SM-G991B; o1s; exynos2100",
+    "(30/11; 440dpi; 1080x2138; Google/google; Pixel 5; redfin; redfin",
+    "(29/10; 420dpi; 1080x2094; samsung; SM-A515F; a51; exynos9611",
+    "(30/11; 440dpi; 1080x2179; Xiaomi; M2101K9AG; renoir; qcom",
+)
+
+
+def app_ua_for(account_key: str) -> str:
+    """This account's app User-Agent: stable per account, MOBILE_UA when the
+    account cannot be identified."""
+    key = (account_key or "").strip()
+    if not key:
+        return MOBILE_UA
+    import hashlib
+    i = int(hashlib.sha256(key.encode("utf-8")).hexdigest(), 16) % len(APP_DEVICES)
+    return _APP_PREFIX + APP_DEVICES[i] + _APP_SUFFIX
+
 # Fallback page budget, used only when the caller configured no `max_pages`
 # of its own. A bound is needed either way: the loop below advances on a
 # `page_token` the API hands back, and a token that never stops coming
@@ -888,14 +918,15 @@ async def _close_quietly(page) -> None:
         pass
 
 
-async def _swap_to_app_ua(route) -> None:
+async def _swap_to_app_ua(route, ua: str = MOBILE_UA) -> None:
     """Route handler: this request, and only this one, goes out with the
-    app User-Agent and without Chrome's Client Hints. Everything else about
-    it -- TLS, HTTP/2, cookies, fetch metadata -- is the browser's own."""
+    app User-Agent (`ua`, this account's own -- see `app_ua_for`) and without
+    Chrome's Client Hints. Everything else about it -- TLS, HTTP/2, cookies,
+    fetch metadata -- is the browser's own."""
     try:
         headers = {k: v for k, v in route.request.headers.items()
                    if not k.lower().startswith("sec-ch-ua")}
-        headers["user-agent"] = MOBILE_UA
+        headers["user-agent"] = ua or MOBILE_UA
         await route.continue_(headers=headers)
     except Exception:
         try:
@@ -997,6 +1028,7 @@ class Discovery:
         # One instagram.com tab per session, reused for every keyword --
         # see `_search_tab` and the note above `_JS_PAGE_GET`.
         self._tab = None
+        self._ua = ""                     # this account's app UA, see _app_ua
         from backend.platforms.instagram import vendor_search
         self.vendor = vendor_search.active() if vendor is None else bool(vendor)
 
@@ -1014,7 +1046,10 @@ class Discovery:
         tab = None
         try:
             tab = await self.ctx.new_page()
-            await tab.route("**/api/v1/users/search/**", _swap_to_app_ua)
+            ua = await self._app_ua()
+            handler = (_swap_to_app_ua if ua == MOBILE_UA
+                       else functools.partial(_swap_to_app_ua, ua=ua))
+            await tab.route("**/api/v1/users/search/**", handler)
             await tab.goto("https://www.instagram.com/", wait_until="domcontentloaded",
                            timeout=self.a.timeout * 1000)
             # THIS IS THE WARM-UP, AND THE ONLY ONE. Session._warmup used to
@@ -1040,6 +1075,56 @@ class Discovery:
             # feed failed): close it, or every retry leaves another blank
             # instagram.com tab open for the rest of the session.
             await _close_quietly(tab)
+            return None
+
+    async def _app_ua(self) -> str:
+        """This account's app User-Agent (see `app_ua_for`), keyed on the
+        `ds_user_id` cookie -- the account's own Instagram id. Read once per
+        session; MOBILE_UA when the cookie cannot be read."""
+        if getattr(self, "_ua", None):
+            return self._ua
+        uid = ""
+        try:
+            for c in await self.ctx.cookies("https://www.instagram.com"):
+                if c.get("name") == "ds_user_id":
+                    uid = str(c.get("value") or "")
+                    break
+        except Exception:
+            uid = ""
+        self._ua = app_ua_for(uid)
+        return self._ua
+
+    async def _tab_warning(self) -> Optional[Signal]:
+        """The warning Instagram is showing ON the search tab, or None.
+
+        THE GAP THIS CLOSES (2026-11-18). Every other platform reads the
+        popup Meta puts over a page ("We suspect automated behavior...");
+        Instagram discovery never did. Its searches are API calls, and the API
+        can keep answering 200 while the tab the account browses from shows
+        the warning -- so the sweep carried on, keyword after keyword, on an
+        account Instagram had just warned. Also catches the tab having been
+        sent to a challenge or suspension page.
+
+        One `evaluate`, no network request. A tab that cannot be had or read
+        is "no warning" -- the response checks still get their turn."""
+        tab = None
+        try:
+            tab = await self._search_tab()
+        except Exception:
+            return None
+        if tab is None:
+            return None
+        try:
+            url = str(getattr(tab, "url", "") or "")
+        except Exception:
+            url = ""
+        path = url.lower()
+        if "/challenge" in path or "/accounts/suspended" in path or "/checkpoint" in path:
+            return Signal(CHALLENGED, f"the search tab was sent to {url}")
+        try:
+            from backend.shared.warning_dialog import dialog_warning
+            return await dialog_warning(tab)
+        except Exception:
             return None
 
     async def _get(self, url: str, headers: dict):
@@ -1148,8 +1233,24 @@ class Discovery:
                 pass
 
         try:
+            # LOOK AT THE TAB BEFORE ASKING ANYTHING (see `_tab_warning`). A
+            # warning showing means no request is sent for this keyword; it
+            # ends as a pushback stop, so the runner rests the account and
+            # the keyword stays owed.
+            warn = await self._tab_warning()
+            if warn is not None and warn.kind in _STOP_ASKING:
+                pushed_back = True
+                out.stopped = STOP_CODE[warn.kind]
+                out.error = (f"{out.stopped}: instagram showed a warning on the search "
+                             f"tab ({warn.kind}: {warn.reason})")
+                try:
+                    governor_for("instagram").record(warn)
+                except Exception:
+                    pass
+
             max_pages = int(getattr(self.a, "max_pages", 0) or 0) or DEFAULT_MAX_PAGES
-            for page_no in (range(max_pages) if max_pages > 0 else itertools.count()):
+            pages = (range(max_pages) if max_pages > 0 else itertools.count())
+            for page_no in (() if pushed_back else pages):
                 if cancelled(self.a):
                     out.stopped = "cancelled"
                     break
@@ -1165,7 +1266,7 @@ class Discovery:
                 res = await self._get(
                     url,
                     {
-                        "User-Agent": MOBILE_UA,
+                        "User-Agent": await self._app_ua(),
                         "x-ig-app-id": "936619743392459",
                         "accept": "application/json",
                     },
@@ -1279,9 +1380,21 @@ class Discovery:
                 # Stopped here, as satisfied: the results are the results.
                 # The FIRST page is left alone -- an empty first page is
                 # `no-results` or a soft block, and both are decided above.
+                #
+                # ...BUT ONLY WHEN SOMEBODY WAS FOUND. Two empty pages in a
+                # row (the first offering `has_more` and a token anyway) is
+                # what a soft block looks like, not a confirmed "nobody":
+                # it used to close the keyword as satisfied with zero
+                # results. Now it is `empty-unconfirmed` -- the web fallback
+                # below gets a chance, and if that is empty too the keyword
+                # stays owed.
                 if page_no > 0 and new_users == 0:
-                    out.stopped = "no-new-results"
-                    out.complete = True
+                    if by_name:
+                        out.stopped = "no-new-results"
+                        out.complete = True
+                    else:
+                        out.stopped = "empty-unconfirmed"
+                        out.complete = False
                     break
 
                 # Respect limits between pages. NOT a fixed number: the same

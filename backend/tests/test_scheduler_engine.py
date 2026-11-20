@@ -439,10 +439,13 @@ class TestTheGapIsASettingAndNeverMissing:
         rig.owed["value"] = 4
         await rig.engine.fire(trigger="manual")
         await rig.drive()
-        # Only c1 -> c2. c2 searched nothing, so it owes nothing and is not in
-        # the lap; the lap covers c1 alone (no neighbour to rest before) and
-        # NO rest is added before it begins, because c2 touched no account.
-        assert len(rig.slept) == 1
+        # c1 -> c2 in the first pass: one rest. NO rest is added before the
+        # lap begins, because c2 touched no account. Since 2026-11-18 c2 --
+        # skipped for want of a session, every keyword owed -- IS in the lap
+        # (that is the case the lap exists for), so the lap's c1 -> c2 adds
+        # the second rest.
+        assert len(rig.slept) == 2
+        assert [g for g, _ in rig.runner.calls].count("c2") == 2
 
     async def test_a_stop_ends_a_rest_at_once(self, monkeypatch):
         monkeypatch.setattr(scheduler_service, "_CLIENT_GAP_S", 3600.0)

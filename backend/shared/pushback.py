@@ -184,6 +184,12 @@ class GovernorConfig:
     breaker_threshold: int = 3
     window_s: float = 900.0
     open_s: float = 1200.0
+    # ONE CHALLENGE OPENS THE BREAKER (Meta only, added 2026-11-18). Every
+    # account leaves from one IP, so a "we suspect automated behaviour" on
+    # account A followed minutes later by the same searches from account B
+    # is the pattern that ties them together -- and the keyword that tripped
+    # A was being replayed on B. Throttles still need `breaker_threshold`.
+    challenge_opens: bool = False
 
 
 class Governor:
@@ -248,6 +254,12 @@ class Governor:
                     f"{len(self._events)} pushback signals in "
                     f"{int(self.cfg.window_s // 60)} min (latest: {signal.reason or signal.kind})"
                 )
+            elif (signal.kind == CHALLENGED and self.cfg.challenge_opens
+                    and now >= self._open_until):
+                self._open_until = now + self.cfg.open_s
+                self._open_reason = (
+                    f"an account was challenged ({signal.reason or signal.kind}) -- every "
+                    f"account from this IP rests rather than repeat the same searches")
         return signal
 
     # -- reading
@@ -313,8 +325,14 @@ def governor_for(platform: str) -> Governor:
     key = _SHARED_GOVERNOR.get(key, key)
     gov = _governors.get(key)
     if gov is None:
-        gov = _governors[key] = Governor(key)
+        cfg = GovernorConfig(challenge_opens=key in _CHALLENGE_OPENS_BREAKER)
+        gov = _governors[key] = Governor(key, cfg)
     return gov
+
+
+# Platforms where ONE challenge pauses every account (see
+# GovernorConfig.challenge_opens). Threads shares Instagram's governor.
+_CHALLENGE_OPENS_BREAKER = frozenset({"instagram"})
 
 
 def all_snapshots() -> list[dict]:

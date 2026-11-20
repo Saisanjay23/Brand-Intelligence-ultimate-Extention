@@ -136,6 +136,7 @@ def _cell_doc(group_id: str, platform: str, tab: str, plan: Any) -> dict:
 
 async def plan(
     group_id: str, job_id: str, platform: str, tabs: Iterable[str], plans: Iterable[Any],
+    fresh: bool = False,
 ) -> int:
     """Declare every cell this job intends to sweep on one platform.
 
@@ -144,10 +145,17 @@ async def plan(
     attempted stays that way rather than never having existed. Returns how
     many cells were declared.
 
-    `$setOnInsert` guards the history: a cell that a previous run already
-    covered must not have its outcome reset to "never attempted" just
-    because a new job listed it again. Only `last_planned_at`/`last_job_id`
-    move on a re-plan.
+    `fresh` -- A FULL RUN STARTS EVERY CELL OWED (added 2026-11-18). A full
+    sweep (not gap-closing) promises to search every planned cell again, so
+    its `outcome` is reset to `""` up front and only this run's own verdict
+    can close it. Without the reset a cell covered LAST night kept saying
+    `satisfied` when tonight's run never reached it -- a hard cancel, a
+    crash, or a ledger write that failed all left yesterday's verdict
+    standing, and the keyword read as searched. `covered_at` and `attempts`
+    are kept, so the last good sweep is still on record.
+
+    Without `fresh` (gap-closing), `$setOnInsert` guards the history: only
+    cells that are new get the owed state, and covered cells are left alone.
     """
     tabs = list(tabs)
     ops: list[UpdateOne] = []
@@ -155,21 +163,22 @@ async def plan(
     for p in plans:
         for tab in tabs:
             cell = _cell_doc(group_id, platform, tab, p)
+            on_insert: dict[str, Any] = {
+                "attempts": 0,
+                "found": 0,
+                "new": 0,
+                "attempted_at": None,
+                "covered_at": None,
+                "first_planned_at": now,
+            }
+            to_set: dict[str, Any] = {**cell, "last_planned_at": now, "last_job_id": job_id}
+            if fresh:
+                to_set.update({"outcome": NEVER, "stop": ""})
+            else:
+                on_insert.update({"outcome": NEVER, "stop": ""})
             ops.append(UpdateOne(
                 {"_id": cell_id(group_id, platform, tab, cell["kw_type"], cell["search"])},
-                {
-                    "$set": {**cell, "last_planned_at": now, "last_job_id": job_id},
-                    "$setOnInsert": {
-                        "outcome": NEVER,
-                        "stop": "",
-                        "attempts": 0,
-                        "found": 0,
-                        "new": 0,
-                        "attempted_at": None,
-                        "covered_at": None,
-                        "first_planned_at": now,
-                    },
-                },
+                {"$set": to_set, "$setOnInsert": on_insert},
                 upsert=True,
             ))
     return await _write(ops, f"plan {platform}")

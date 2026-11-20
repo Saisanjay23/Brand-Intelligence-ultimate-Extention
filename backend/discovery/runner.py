@@ -238,6 +238,17 @@ async def _close_quietly(what: str, close) -> None:
 # session's concurrent tabs, one level up.
 WORKER_STAGGER_SEC = 2.0
 
+
+def _jittered_stagger(index: int, step: float) -> float:
+    """`index * step`, plus up to one more `step` at random (added
+    2026-11-18). Exact 0/2/4-second starts are a metronome -- three accounts,
+    or three Facebook tabs for one query, opening on the dot is a rhythm no
+    person makes. Same average spacing; 0 when `step` is 0 (tests)."""
+    if step <= 0:
+        return 0.0
+    import random
+    return index * step + random.uniform(0.0, step)
+
 # Bound on browser workers open at once across the WHOLE process, which is
 # the number that actually decides whether the host copes. `_run` sweeps
 # every ready platform concurrently, so a per-platform cap cannot see the
@@ -1111,15 +1122,27 @@ class DiscoveryRunner:
         """This client's stored configuration, or None when it cannot be
         read. Never raises: a config read that hiccuped must cost the
         permutations and the saved scope, never the sweep itself."""
+        client, _err = await self._client_read(group_id)
+        return client
+
+    async def _client_read(self, group_id: str) -> tuple[Optional[dict], Optional[Exception]]:
+        """(client, None) when read; (None, None) when no such client exists
+        (an ad-hoc sweep); (None, error) when the READ failed -- which
+        `start` must not mistake for "no client", see there."""
         try:
             from backend.database.repositories import client_repository as clients_db
-            return await clients_db.get(group_id)
-        except Exception as e:                   # noqa: BLE001 - never fatal
+            from backend.shared.errors import NotFoundError
+        except Exception as e:                   # noqa: BLE001
+            return None, e
+        try:
+            return await clients_db.get(group_id), None
+        except NotFoundError:
+            return None, None
+        except Exception as e:                   # noqa: BLE001 - reported by the caller
             log.warning(
                 f"discovery: could not read client {group_id!r} "
-                f"({type(e).__name__}: {e}) -- sweeping the requested terms as given, "
-                "on every ready platform")
-            return None
+                f"({type(e).__name__}: {e})")
+            return None, e
 
     def _plans_from(
         self, client: Optional[dict], ind: list[str], dom: list[str],
@@ -1171,7 +1194,17 @@ class DiscoveryRunner:
         # EXPANDED, not taken as given: each requested parent brings its own
         # permutations along -- see `_plans_for` for what used to happen
         # instead.
-        client = await self._client(group_id)
+        client, read_error = await self._client_read(group_id)
+        if read_error is not None:
+            # A FAILED READ IS NOT "NO CLIENT" (added 2026-11-18). Degrading
+            # to the bare parents here silently dropped every permutation:
+            # they were never planned, so the ledger could not even owe
+            # them, and the run reported nothing missing. Refuse instead --
+            # the scheduler files this as a failed start and retries it.
+            raise RuntimeError(
+                f"could not read client {group_id!r} "
+                f"({type(read_error).__name__}: {read_error}) -- not sweeping, because "
+                f"its keyword permutations would be silently skipped")
         plan = self._plans_from(client, ind, dom)
         ready, skipped = await self.platform_readiness(platforms)
 
@@ -1454,8 +1487,11 @@ class DiscoveryRunner:
         # ledger describes everything this job is supposed to do. If the
         # plan could not be written at all, the ledger cannot be trusted to
         # say what is owed, and the whole plan is swept instead.
+        # A FULL run resets every planned cell to owed (`fresh`), so only
+        # this run's own verdict can close it -- see coverage_db.plan.
         planned = await coverage_db.plan(
-            job.group_id, job.id, platform_id, tabs, job.keyword_plan)
+            job.group_id, job.id, platform_id, tabs, job.keyword_plan,
+            fresh=not job.only_owed)
         items = await self._queue_for(
             job, platform_id, tabs,
             ledger_ok=bool(planned) or not job.keyword_plan)
@@ -1553,6 +1589,19 @@ class DiscoveryRunner:
                         log.error(
                             f"discovery job {job.id}: {platform_id} worker failed -- "
                             f"{worker_error}")
+        except asyncio.CancelledError:
+            # THE HARD STOP (JobStore.cancel, a few seconds after Stop or the
+            # scheduler's ceiling). CancelledError is not an Exception, so it
+            # used to skip the branch below and `_abandon` never ran. The
+            # fresh plan already leaves every unreached cell owed; this names
+            # WHY, best-effort and briefly, then lets the cancel carry on.
+            try:
+                await asyncio.wait_for(
+                    self._abandon(job, run, "hard-stopped before this keyword was reached"),
+                    timeout=5.0)
+            except BaseException:                          # noqa: BLE001
+                pass
+            raise
         except Exception as e:
             prog.status = "failed"
             prog.note = f"{type(e).__name__}: {e}"
@@ -1815,7 +1864,7 @@ class DiscoveryRunner:
                 # platform in the same instant -- the same reasoning
                 # TAB_STAGGER_SEC already applies within one session's own
                 # concurrent tabs, one level up.
-                await asyncio.sleep(worker_index * WORKER_STAGGER_SEC)
+                await asyncio.sleep(_jittered_stagger(worker_index, WORKER_STAGGER_SEC))
 
             session = None
             discoverer = None
@@ -2276,9 +2325,21 @@ class DiscoveryRunner:
                         # genuinely reached this platform's search box, so
                         # both close the coverage question; `broken` leaves
                         # it owed for the next run.
+                        #
+                        # EXCEPT A CUT-SHORT SWEEP THAT BROUGHT BACK NOTHING.
+                        # `truncated` closes a cell because results came back,
+                        # just not all of them. Stopped by a Stop, a time
+                        # budget or a stuck cursor BEFORE any result arrived,
+                        # nothing proves the term was ever answered -- it is a
+                        # clean zero nobody confirmed. The ledger keeps it owed
+                        # (`broken`); the run's own tally above is unchanged.
+                        ledger_outcome = outcome
+                        if (outcome == resilience.TRUNCATED and saved_count == 0
+                                and not (getattr(sweep, "hits", None) or [])):
+                            ledger_outcome = resilience.BROKEN
                         await coverage_db.record(
                             job.group_id, job.id, platform_id, tab, kw_type,
-                            keyword, outcome, stop=sweep_stopped,
+                            keyword, ledger_outcome, stop=sweep_stopped,
                             found=saved_count, new=new_count)
                         resolved.add(tab)
 
@@ -2488,7 +2549,8 @@ class DiscoveryRunner:
                                         item.keyword, item.kw_type, item.parent,
                                         item.targets, tab,
                                         stats, fatal_kind, resolved,
-                                        stagger=i * TAB_STAGGER_SEC, own_options=True,
+                                        stagger=_jittered_stagger(i, TAB_STAGGER_SEC),
+                                        own_options=True,
                                     )
 
                             reasons = await asyncio.gather(

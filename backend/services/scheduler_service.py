@@ -658,7 +658,19 @@ class SchedulerEngine:
         sweep that genuinely found nothing.
         """
         client_id = entry["client_id"]
-        client = await self._live_client(client_id)
+        try:
+            client = await self._live_client(client_id)
+        except Exception as e:                              # noqa: BLE001
+            # A FAILED READ IS NOT A DELETED CLIENT (added 2026-11-18). It
+            # used to be reported as "no longer in the directory", with
+            # nothing searched or owed. It is a failed turn, owed in full,
+            # and the gap-closing lap comes back for it.
+            entry["owed"] = OWED_UNKNOWN
+            entry["owed_checked"] = True
+            await self._settle(entry, "failed",
+                               f"could not read this client ({type(e).__name__}: {e}) "
+                               f"-- nothing searched; retried in the gap-closing lap")
+            return
         if client:
             entry["name"] = client.get("name") or entry["name"] or client_id
 
@@ -725,6 +737,9 @@ class SchedulerEngine:
                 notify_failures=False,
             )
         except Exception as e:                              # noqa: BLE001
+            # Owed in full, and checked, so the gap-closing lap retries it.
+            entry["owed"] = await self._owed_for(client_id)
+            entry["owed_checked"] = True
             await self._settle(entry, "failed", f"could not start: {type(e).__name__}: {e}")
             return
 
@@ -741,6 +756,11 @@ class SchedulerEngine:
             # found nothing. It is a skip, and it now says so, with reasons.
             why = ", ".join(f"{k}: {v}" for k, v in skipped.items())
             entry["platforms"] = {p: "skipped" for p in skipped}
+            # Every keyword is owed (start() wrote the misses). Counted now so
+            # the gap-closing lap comes back once an account is free again --
+            # the exact case the lap exists for.
+            entry["owed"] = await self._owed_for(client_id)
+            entry["owed_checked"] = True
             await self._settle(
                 entry, "skipped",
                 f"nothing swept -- {why}" if why
@@ -777,6 +797,7 @@ class SchedulerEngine:
                 # The job's own report cannot say which keywords went
                 # unsearched; the ledger can, and it outlives the job.
                 owed = await self._owed_for(entry["client_id"])
+                entry["owed_checked"] = True
                 if job.status == "done":
                     status = "done"
                 elif job.status == "cancelled":
@@ -797,8 +818,14 @@ class SchedulerEngine:
                 # See `_CLIENT_CEILING_S`. Cut it loose so the rest of the
                 # queue still gets swept tonight, and say exactly why.
                 await self._cancel_now(job.id)
+                # WAIT FOR THE CANCEL TO LAND before counting what is owed.
+                # Read straight after the cancel was SENT, the ledger had not
+                # yet recorded the unreached keywords, the count came back too
+                # low (often 0), and the gap-closing lap skipped the client.
+                await self._await_settled(job)
                 self._mirror(entry, job)
                 entry["owed"] = await self._owed_for(entry["client_id"])
+                entry["owed_checked"] = True
                 self._collect_findings(entry, job)
                 await self._settle(
                     entry, "failed",
@@ -838,7 +865,14 @@ class SchedulerEngine:
         ban. One lap closes the transient gaps; whatever still owes after
         it is a real problem, and stays visible as owed work for a human.
         """
-        owing = [e for e in entries if e.get("owed", OWED_UNKNOWN) > 0]
+        # UNKNOWN IS OWED. A client whose count could not be read, whose turn
+        # found no free account, or whose start failed was skipped here
+        # because only `> 0` counted -- the lap's own reason for existing.
+        # `owed_checked` limits that to entries that really reached the
+        # question (not, say, a client with no keywords at all).
+        owing = [e for e in entries
+                 if e.get("owed", OWED_UNKNOWN) > 0
+                 or (e.get("owed_checked") and e.get("owed") == OWED_UNKNOWN)]
         if not owing:
             return
         log.info(f"scheduler: gap-closing lap over {len(owing)} client(s)")
@@ -868,7 +902,9 @@ class SchedulerEngine:
             entry["swept"] = False
             entry["status"] = "pending"
             entry["job_id"] = ""
-            entry["message"] = f"closing {entry['owed']} missed search(es)..."
+            entry["message"] = (
+                f"closing {entry['owed']} missed search(es)..." if entry.get("owed", 0) > 0
+                else "retrying -- the first pass could not finish this client...")
             await self._flush()
             try:
                 await self._run_entry(entry, only_owed=True)
@@ -943,13 +979,25 @@ class SchedulerEngine:
         two in the morning. Reading the keywords and caps that were true
         when it was queued would mean an edit made in between is silently
         ignored -- and for an overnight run there is nobody there to notice.
+
+        None ONLY when the client genuinely does not exist. A read that
+        FAILED raises (since 2026-11-18): it used to answer None too, and the
+        client was reported "deleted" with nothing searched or owed.
         """
         try:
             return await clients_db.try_get(client_id)
         except Exception as e:                              # noqa: BLE001
             log.warning(f"scheduler: could not read client {client_id}: "
                         f"{type(e).__name__}: {e}")
-            return None
+            raise
+
+    async def _await_settled(self, job: Any, timeout_s: float = 30.0) -> None:
+        """Wait (bounded) for a job we just cancelled to reach its end, so
+        what it recorded as owed on the way out is in the ledger before
+        anyone counts it."""
+        deadline = time.time() + timeout_s
+        while job.status not in ("done", "failed", "cancelled") and time.time() < deadline:
+            await asyncio.sleep(min(_POLL_S, 1.0))
 
     async def _owed_for(self, group_id: str) -> int:
         """What this client still owes, straight from the durable ledger.
@@ -978,7 +1026,10 @@ class SchedulerEngine:
         clean bill of health.
         """
         try:
-            client = await self._live_client(group_id)
+            try:
+                client = await self._live_client(group_id)
+            except Exception:                               # noqa: BLE001
+                client = None                               # -> ledger-wide count
             if client is None:
                 return int((await coverage_db.summary(group_id))["owed"])
             from backend.discovery.runner import tabs_for

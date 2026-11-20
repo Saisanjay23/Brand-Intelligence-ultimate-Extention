@@ -73,7 +73,17 @@ def _tab(pages: list[dict]):
     tab.is_closed = MagicMock(return_value=False)
     tab.route = AsyncMock()
     tab.goto = AsyncMock()
-    tab.evaluate = AsyncMock(side_effect=[{"status": 200, "text": json.dumps(p)} for p in pages])
+    responses = iter([{"status": 200, "text": json.dumps(p)} for p in pages])
+
+    async def _evaluate(script, *a, **kw):
+        # The warning-popup check (shared/warning_dialog.py) reads dialog
+        # text first; no popup is showing. Everything else is a search.
+        from backend.shared.warning_dialog import JS_DIALOG_TEXT
+        if script == JS_DIALOG_TEXT:
+            return ""
+        return next(responses)
+
+    tab.evaluate = AsyncMock(side_effect=_evaluate)
     return tab
 
 
