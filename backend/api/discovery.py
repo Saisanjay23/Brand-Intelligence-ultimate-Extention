@@ -401,8 +401,9 @@ class DiscoveredProfile(BaseModel):
                     "profile whether or not its name resembles them.")
     name_exact_run: Optional[bool] = Field(
         None,
-        description="True High Match: the keyword's letters appear in the profile name as one "
-                    "contiguous run, punctuation/spacing/case ignored (see "
+        description="True High Match: the keyword's letters appear in the profile name OR the "
+                    "username as one contiguous run -- at the start, middle or end -- "
+                    "punctuation/spacing/case ignored (see "
                     "shared/text.py::contiguous_letters_match). This, not a threshold on "
                     "name_score, is what the High/Medium/Low Match filter should gate on -- "
                     "name_score alone is word-order-insensitive and rates a reordered name "
@@ -765,7 +766,7 @@ async def list_profiles(
     match_level: Optional[Literal["high", "medium", "low"]] = Query(
         None,
         description="Name-match band. `high` is a true contiguous letter-run of "
-                    "the keyword inside the profile name (name_exact_run), NOT a "
+                    "the keyword inside the profile name or username (name_exact_run), NOT a "
                     "score threshold -- a reordered name scores 100 but is not a "
                     "High match. `medium`/`low` band on name_score around 50.",
     ),

@@ -660,9 +660,16 @@ def row_to_fields(
     # cascade, and reports the single term that won -- so the score, the
     # exact-run flag and the keyword shown on the card all describe the
     # same comparison.
+    #
+    # The USERNAME is graded too, for High: the brand anywhere in the handle
+    # is as strong a sign as the brand in the display name. Only a real
+    # handle -- never the numeric id a platform falls back to, which can
+    # hold no keyword anyway.
     fallback = (kw_groups.MatchTarget(parent=keyword, terms=(keyword,)),)
+    handle = row.username or handle_from_url(row.url)
     match = kw_groups.best_match(
-        targets or fallback, row.profile_name, name_score, contiguous_letters_match)
+        targets or fallback, row.profile_name, name_score, contiguous_letters_match,
+        handle=handle)
     # An analysis-seeded row arrives with its own score already set (see
     # each analysis_engine's fill); discovery's own hits never do, and
     # overwriting a real reading with a search-time one would be a

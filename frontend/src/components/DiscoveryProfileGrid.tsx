@@ -279,7 +279,7 @@ function matchReason(p: DiscoveredProfile): string {
   const against = term ? `"${term}"` : "this profile's keyword";
   const score = p.name_score != null ? ` (name score ${p.name_score}/100)` : "";
   if (p.name_exact_run) {
-    return `High match: the name contains ${against} as one contiguous run${score}.`;
+    return `High match: the name or username contains ${against} as one contiguous run${score}.`;
   }
   if (p.name_score != null && p.name_score >= MATCH_MEDIUM_THRESHOLD) {
     return `Medium match: the name resembles ${against} but does not contain it as a contiguous run${score}.`;

@@ -189,8 +189,13 @@ class Row:
         Deliberately independent of `name_score`/`name_yes` above (those
         stay a fuzzy, order-insensitive similarity used for the Risk/
         Priority rubric), a profile can score High on name_score's fuzzy
-        token overlap while failing this (reordered words) or vice versa."""
-        return contiguous_letters_match(self.profile_name, self.target)
+        token overlap while failing this (reordered words) or vice versa.
+
+        The `username` counts as well: the keyword anywhere in the handle
+        (start, middle or end) is High, same as in the display name -- see
+        shared/keywords.py::best_match for why."""
+        return contiguous_letters_match(self.profile_name, self.target) or bool(
+            self.username and contiguous_letters_match(self.username, self.target))
 
     @property
     def risk(self) -> int:

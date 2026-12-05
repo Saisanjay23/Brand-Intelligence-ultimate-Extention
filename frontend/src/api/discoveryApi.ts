@@ -227,8 +227,9 @@ export interface DiscoveredProfile {
   // which is provenance (what was searched) rather than the verdict.
   match_term?: string;
   name_score: number | null;
-  // True High Match: the keyword's letters appear in this name as one
-  // contiguous run (spacing/punctuation/case ignored). Word-order-sensitive
+  // True High Match: the keyword's letters appear in this name OR the
+  // username as one contiguous run, anywhere in it (spacing/punctuation/case
+  // ignored). Word-order-sensitive
   // in a way name_score alone is not -- see matchLevelOf in
   // DiscoveryProfileGrid.tsx, which gates "high" on this rather than a
   // name_score threshold.

@@ -1132,7 +1132,7 @@ def _build_query(
         # a plain threshold on name_score:
         #
         #   High   -> name_exact_run: the keyword's letters appear inside the
-        #             profile name as one contiguous run.
+        #             profile name or the username as one contiguous run.
         #   Medium -> not High, and name_score >= MEDIUM_MATCH_THRESHOLD.
         #   Low    -> everything else, a missing/blank score included.
         #

@@ -437,6 +437,7 @@ class NameMatch:
 
 def best_match(
     plan_or_targets, name: str, scorer, exact_predicate,
+    handle: str = "",
 ) -> NameMatch:
     """The strongest match between `name` and any term of any target.
 
@@ -472,6 +473,15 @@ def best_match(
     `scorer`/`exact_predicate` are injected for the same reason
     `resolve_parent` injects its scorer: this module stays free of the
     text-matching stack and stays testable without it.
+
+    THE USERNAME COUNTS FOR HIGH TOO. `handle` is the profile's username.
+    An impersonator often keeps a harmless display name and puts the brand
+    in the handle ("Abhay Kewlani" @GAUTAM_ADANI9), and grading the display
+    name alone left every one of those in Low. So the exact run is checked
+    against the display name AND the handle -- the keyword at the start,
+    middle or end of either one is High. `score` stays the display name's:
+    it is the fuzzy Medium/Low band, and a handle's digits and underscores
+    would only blur it.
     """
     targets = getattr(plan_or_targets, "targets", plan_or_targets) or ()
     if not targets:
@@ -485,7 +495,8 @@ def best_match(
             except Exception:                    # noqa: BLE001 - never fatal
                 score = 0
             try:
-                run = bool(exact_predicate(name or "", term))
+                run = bool(exact_predicate(name or "", term)) or bool(
+                    handle and exact_predicate(handle, term))
             except Exception:                    # noqa: BLE001 - never fatal
                 run = False
             rank = (run, score, _specificity(term))
