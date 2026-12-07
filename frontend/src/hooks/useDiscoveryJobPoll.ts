@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "react-hot-toast";
 import { discoveryApi } from "../api/discoveryApi";
-import type { DiscoveryJobState } from "../api/discoveryApi";
+import type { DiscoveryApi, DiscoveryJobState } from "../api/discoveryApi";
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
 
@@ -97,7 +97,15 @@ function notifyFinished(job: DiscoveryJobState): void {
 // it ends. Without it the grid had no idea results were landing: the rows
 // were in Mongo the whole time, and the only way to see them was to leave
 // the tab and come back, which remounted the grid and forced a fetch.
-export function useDiscoveryJobPoll(onFinish?: () => void, onProgress?: () => void) {
+// `api` is which mount to follow the job on: the client API by default (every
+// existing caller), or the /quick one for a Quick search's sweep.
+export function useDiscoveryJobPoll(
+  onFinish?: () => void,
+  onProgress?: () => void,
+  api: Pick<DiscoveryApi, "getJob" | "cancelJob"> = discoveryApi,
+) {
+  const apiRef = useRef(api);
+  apiRef.current = api;
   const [job, setJob] = useState<DiscoveryJobState | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // The in-flight long poll, so it can be cut short rather than left to
@@ -150,7 +158,7 @@ export function useDiscoveryJobPoll(onFinish?: () => void, onProgress?: () => vo
       const ac = new AbortController();
       abort.current = ac;
       try {
-        const updated = await discoveryApi.getJob(jobId, {
+        const updated = await apiRef.current.getJob(jobId, {
           rev, wait: WAIT_S, signal: ac.signal,
         });
         if (stale()) return;
@@ -236,7 +244,7 @@ export function useDiscoveryJobPoll(onFinish?: () => void, onProgress?: () => vo
     if (!job || cancelling) return;
     setCancelling(true);
     try {
-      await discoveryApi.cancelJob(job.job_id);
+      await apiRef.current.cancelJob(job.job_id);
       toast("Stopping -- this can take a few seconds", { icon: "⏹" });
     } catch (e) {
       setCancelling(false);

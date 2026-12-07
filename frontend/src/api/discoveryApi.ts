@@ -151,6 +151,7 @@ export interface PlatformSweepState {
 }
 
 export interface DiscoveryJobState {
+  resume_required?: boolean;
   job_id: string;
   group_id: string;
   status: JobStatus;
@@ -341,86 +342,161 @@ export interface AnalyseValidatedAccepted {
   skipped: SkippedInput[];
 }
 
-export const discoveryApi = {
-  platforms: () => fetch(url("/discovery/platforms")).then(json<{ items: PlatformState[] }>),
+type DiscoveryDelivery = { key: string; body: string };
+const pendingDeliveries = new Map<string, DiscoveryDelivery>();
+const deliveryStorageKey = (jobId: string) => `discovery-retry/${jobId}`;
 
-  startDiscovery: (body: StartDiscoveryBody) =>
-    post("/discovery/jobs", body).then(json<StartDiscoveryAccepted>),
+function rememberDelivery(jobId: string, delivery?: DiscoveryDelivery) {
+  if (delivery) pendingDeliveries.set(jobId, delivery);
+  else pendingDeliveries.delete(jobId);
+  try {
+    if (delivery) sessionStorage.setItem(deliveryStorageKey(jobId), JSON.stringify(delivery));
+    else sessionStorage.removeItem(deliveryStorageKey(jobId));
+  } catch { /* The open tab still has its original request if storage is unavailable. */ }
+}
 
-  // WHAT THIS CLIENT STILL OWES, read from the durable per-cell ledger
-  // rather than from a job. A job's progress is aggregate, in-memory and
-  // gone by morning; this answers "was every keyword actually searched"
-  // for a sweep that finished last week.
-  coverage: (groupId: string, platform?: string) =>
-    fetch(url(
-      `/discovery/coverage/${encodeURIComponent(groupId)}`
-      + (platform ? `?platform=${encodeURIComponent(platform)}` : ""),
-    )).then(json<CoverageReport>),
+function originalDelivery(jobId: string): DiscoveryDelivery | undefined {
+  const pending = pendingDeliveries.get(jobId);
+  if (pending) return pending;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(deliveryStorageKey(jobId)) || "null");
+    if (typeof saved?.key === "string" && typeof saved?.body === "string") return saved;
+  } catch { /* The job can also be followed from a different tab. */ }
+}
 
-// LONG POLL, NOT A TICK. Passing the `rev` from the previous response plus
-// a `wait` makes the backend hold the request open until the job actually
-// moves, then answer at once -- so a saved profile reaches the screen about
-// a tenth of a second after it is written, instead of on the next interval,
-// and an idle job costs one request per wait window rather than one every
-// two seconds. Omit both and this is the plain immediate snapshot it has
-// always been. See backend/shared/live_poll.py.
-  getJob: (jobId: string, watch?: { rev?: string; wait?: number; signal?: AbortSignal }) => {
-    const p = new URLSearchParams();
-    if (watch?.rev) p.set("rev", watch.rev);
-    if (watch?.wait) p.set("wait", String(watch.wait));
-    const q = p.toString();
-    return fetch(url(`/discovery/jobs/${jobId}${q ? `?${q}` : ""}`), { signal: watch?.signal })
-      .then((res) => {
-        // A 404 is the server saying it does not know this job -- it was
-        // evicted, or the backend restarted and the in-memory job went with
-        // it. Retrying will never change that, so it is marked.
-        if (res.status === 404) throw Object.assign(new Error("job not found"), { notFound: true });
-        return json<DiscoveryJobState>(res);
-      });
-  },
+async function deliverDiscovery(delivery: DiscoveryDelivery): Promise<StartDiscoveryAccepted> {
+  const request = {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Idempotency-Key": delivery.key },
+    body: delivery.body,
+  };
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(url("/discovery/jobs"), request);
+      if (response.ok) return await response.json() as StartDiscoveryAccepted;
+      if (response.status === 503 && attempt === 0) continue;
+    } catch (error) {
+      // Delivery or acknowledgement was interrupted. Replay this exact click once.
+      if (attempt === 0 && !(error instanceof DOMException && error.name === "AbortError")) continue;
+      throw error;
+    }
+    return json<StartDiscoveryAccepted>(response);
+  }
+}
 
-  cancelJob: (jobId: string) =>
-    post(`/discovery/jobs/${jobId}/cancel`, {}).then(json<{ cancelled: boolean }>),
+async function startDiscovery(body: StartDiscoveryBody): Promise<StartDiscoveryAccepted> {
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const delivery = { key, body: JSON.stringify(body) };
+  const accepted = await deliverDiscovery(delivery);
+  if (accepted.status === "queued" || accepted.status === "running") rememberDelivery(accepted.job_id, delivery);
+  return accepted;
+}
 
-  listProfiles: (q: ListProfilesQuery) => {
-    const p = new URLSearchParams({ group_id: q.group_id });
-    if (q.platform) p.set("platform", q.platform);
-    if (q.status) p.set("status", q.status);
-    if (q.keyword) p.set("keyword", q.keyword);
-    if (q.search) p.set("search", q.search);
-    if (q.age) p.set("age", q.age);
-    if (q.validated_age) p.set("validated_age", q.validated_age);
-    if (q.first_seen_from) p.set("first_seen_from", q.first_seen_from);
-    if (q.first_seen_to) p.set("first_seen_to", q.first_seen_to);
-    if (q.logo_matched) p.set("logo_matched", "true");
-    if (q.is_original !== undefined) p.set("is_original", String(q.is_original));
-    if (q.match_level) p.set("match_level", q.match_level);
-    if (q.entity_type) p.set("entity_type", q.entity_type);
-    if (q.keyword_match_type) p.set("keyword_match_type", q.keyword_match_type);
-    if (q.limit) p.set("limit", String(q.limit));
-    if (q.offset) p.set("offset", String(q.offset));
-    return fetch(url(`/discovery/profiles?${p}`)).then(json<DiscoveredProfilePage>);
-  },
+async function refuseStart(_body: StartDiscoveryBody): Promise<StartDiscoveryAccepted> {
+  throw new Error("Quick searches start their sweeps through quickApi, not discoveryApi.");
+}
 
-  setProfileStatus: (ids: string[], status: ProfileStatus) =>
-    post("/discovery/profiles/status", { ids, status }).then(json<SetProfileStatusResult>),
+// A FACTORY, so every read, triage and delete call can be pointed at another
+// mount of the same API: `createDiscoveryApi("/quick")` is Quick Discovery
+// (backend/api/quick.py), whose results live apart from every client's. The
+// default instance below is exactly the object this module always exported.
+export function createDiscoveryApi(prefix = "") {
+  return {
+    platforms: () => fetch(url(`${prefix}/discovery/platforms`)).then(json<{ items: PlatformState[] }>),
+    // Only the default instance can start a sweep: a mirror (Quick) starts
+    // its sweeps through its own endpoint, never the client one.
+    startDiscovery: prefix ? refuseStart : startDiscovery,
 
-  // Mark profiles as the genuine account (or un-mark them). Independent of
-  // triage status: it answers "is this us?", not "have we looked at it?"
-  setProfileOriginal: (ids: string[], isOriginal: boolean) =>
-    post("/discovery/profiles/original", { ids, is_original: isOriginal })
-      .then(json<SetProfileStatusResult>),
+    // WHAT THIS CLIENT STILL OWES, read from the durable per-cell ledger
+    // rather than from a job. A job's progress is aggregate, in-memory and
+    // gone by morning; this answers "was every keyword actually searched"
+    // for a sweep that finished last week.
+    coverage: (groupId: string, platform?: string) =>
+      fetch(url(
+        `${prefix}/discovery/coverage/${encodeURIComponent(groupId)}`
+        + (platform ? `?platform=${encodeURIComponent(platform)}` : ""),
+      )).then(json<CoverageReport>),
 
-  analyseValidated: (body: AnalyseValidatedBody) =>
-    post("/discovery/profiles/analyse", body).then(json<AnalyseValidatedAccepted>),
+  // LONG POLL, NOT A TICK. Passing the `rev` from the previous response plus
+  // a `wait` makes the backend hold the request open until the job actually
+  // moves, then answer at once -- so a saved profile reaches the screen about
+  // a tenth of a second after it is written, instead of on the next interval,
+  // and an idle job costs one request per wait window rather than one every
+  // two seconds. Omit both and this is the plain immediate snapshot it has
+  // always been. See backend/shared/live_poll.py.
+    getJob: (jobId: string, watch?: { rev?: string; wait?: number; signal?: AbortSignal }) => {
+      const p = new URLSearchParams();
+      if (watch?.rev) p.set("rev", watch.rev);
+      if (watch?.wait) p.set("wait", String(watch.wait));
+      const q = p.toString();
+      return fetch(url(`${prefix}/discovery/jobs/${jobId}${q ? `?${q}` : ""}`), { signal: watch?.signal })
+        .then((res) => {
+          // A 404 is the server saying it does not know this job -- it was
+          // evicted, or the backend restarted and the in-memory job went with
+          // it. Retrying will never change that, so it is marked.
+          if (res.status === 404) throw Object.assign(new Error("job not found"), { notFound: true });
+          return json<DiscoveryJobState>(res);
+        }).then(async (state) => {
+          if (state.resume_required && !watch?.signal?.aborted) {
+            const original = originalDelivery(jobId);
+            if (original) await deliverDiscovery(original);
+            // Pause between polls even if this tab lacks the original request.
+            return { ...state, rev: "" };
+          }
+          if (["done", "failed", "cancelled"].includes(state.status)) rememberDelivery(jobId);
+          return state;
+        });
+    },
 
-  // Irreversible. Omitting both platform and status deletes every
-  // discovery-phase row for this group -- the confirmation dialog before
-  // calling this is what stands between an analyst and that, not the API.
-  deletePlatformData: (q: { group_id: string; platform?: string; status?: ProfileStatus }) => {
-    const p = new URLSearchParams({ group_id: q.group_id });
-    if (q.platform) p.set("platform", q.platform);
-    if (q.status) p.set("status", q.status);
-    return post(`/discovery/profiles/delete?${p}`, {}).then(json<{ deleted: number }>);
-  },
-};
+    cancelJob: (jobId: string) =>
+      post(`${prefix}/discovery/jobs/${jobId}/cancel`, {}).then(json<{ cancelled: boolean }>),
+
+    listProfiles: (q: ListProfilesQuery) => {
+      const p = new URLSearchParams({ group_id: q.group_id });
+      if (q.platform) p.set("platform", q.platform);
+      if (q.status) p.set("status", q.status);
+      if (q.keyword) p.set("keyword", q.keyword);
+      if (q.search) p.set("search", q.search);
+      if (q.age) p.set("age", q.age);
+      if (q.validated_age) p.set("validated_age", q.validated_age);
+      if (q.first_seen_from) p.set("first_seen_from", q.first_seen_from);
+      if (q.first_seen_to) p.set("first_seen_to", q.first_seen_to);
+      if (q.logo_matched) p.set("logo_matched", "true");
+      if (q.is_original !== undefined) p.set("is_original", String(q.is_original));
+      if (q.match_level) p.set("match_level", q.match_level);
+      if (q.entity_type) p.set("entity_type", q.entity_type);
+      if (q.keyword_match_type) p.set("keyword_match_type", q.keyword_match_type);
+      if (q.limit) p.set("limit", String(q.limit));
+      if (q.offset) p.set("offset", String(q.offset));
+      return fetch(url(`${prefix}/discovery/profiles?${p}`)).then(json<DiscoveredProfilePage>);
+    },
+
+    setProfileStatus: (ids: string[], status: ProfileStatus) =>
+      post(`${prefix}/discovery/profiles/status`, { ids, status }).then(json<SetProfileStatusResult>),
+
+    // Mark profiles as the genuine account (or un-mark them). Independent of
+    // triage status: it answers "is this us?", not "have we looked at it?"
+    setProfileOriginal: (ids: string[], isOriginal: boolean) =>
+      post(`${prefix}/discovery/profiles/original`, { ids, is_original: isOriginal })
+        .then(json<SetProfileStatusResult>),
+
+    analyseValidated: (body: AnalyseValidatedBody) =>
+      post(`${prefix}/discovery/profiles/analyse`, body).then(json<AnalyseValidatedAccepted>),
+
+    // Irreversible. Omitting both platform and status deletes every
+    // discovery-phase row for this group -- the confirmation dialog before
+    // calling this is what stands between an analyst and that, not the API.
+    deletePlatformData: (q: { group_id: string; platform?: string; status?: ProfileStatus }) => {
+      const p = new URLSearchParams({ group_id: q.group_id });
+      if (q.platform) p.set("platform", q.platform);
+      if (q.status) p.set("status", q.status);
+      return post(`${prefix}/discovery/profiles/delete?${p}`, {}).then(json<{ deleted: number }>);
+    },
+  };
+}
+
+export type DiscoveryApi = ReturnType<typeof createDiscoveryApi>;
+
+export const discoveryApi = createDiscoveryApi();

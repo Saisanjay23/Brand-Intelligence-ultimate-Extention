@@ -105,101 +105,111 @@ export interface SavedResultPage {
   retention_hours: number;
 }
 
-export const analysisApi = {
-  // `orgId` is the client this batch belongs to, and it is what keeps one
-  // client's readings out of another's workspace: the backend stores every
-  // result under it, keys the result_id by it, and only ever lists results
-  // back to the same client. An empty id is a scratch run with no client
-  // selected -- its own bucket, not a wildcard.
-  start: async (
-    urls: string[], targetName?: string, officialFeed?: string, orgId?: string,
-  ): Promise<AnalysisStartResponse> => {
-    const res = await post("/analysis/jobs", {
-      urls,
-      target_name: targetName || "",
-      official_feed: officialFeed || "",
-      org_id: orgId || "",
-    });
-    return json<AnalysisStartResponse>(res);
-  },
+// A FACTORY, so the same calls can be pointed at another mount of the same
+// API: `createAnalysisApi("/quick")` is Quick Analysis (backend/api/quick.py),
+// which stores its results apart from every client's. The default instance
+// below is exactly the object this module always exported.
+export function createAnalysisApi(prefix = "") {
+  return {
+    // `orgId` is the client this batch belongs to, and it is what keeps one
+    // client's readings out of another's workspace: the backend stores every
+    // result under it, keys the result_id by it, and only ever lists results
+    // back to the same client. An empty id is a scratch run with no client
+    // selected -- its own bucket, not a wildcard.
+    start: async (
+      urls: string[], targetName?: string, officialFeed?: string, orgId?: string,
+    ): Promise<AnalysisStartResponse> => {
+      const res = await post(`${prefix}/analysis/jobs`, {
+        urls,
+        target_name: targetName || "",
+        official_feed: officialFeed || "",
+        org_id: orgId || "",
+      });
+      return json<AnalysisStartResponse>(res);
+    },
 
-// LONG POLL, NOT A TICK. Passing the `rev` from the previous response plus
-// a `wait` makes the backend hold the request open until the job actually
-// moves, then answer at once -- so a completed scraped URL reaches the screen about
-// a tenth of a second after it is written, instead of on the next interval,
-// and an idle job costs one request per wait window rather than one every
-// two seconds. Omit both and this is the plain immediate snapshot it has
-// always been. See backend/shared/live_poll.py.
-  getJob: async (
-    jobId: string,
-    watch?: { rev?: string; wait?: number; signal?: AbortSignal },
-  ): Promise<AnalysisJobResponse> => {
-    const p = new URLSearchParams();
-    if (watch?.rev) p.set("rev", watch.rev);
-    if (watch?.wait) p.set("wait", String(watch.wait));
-    const q = p.toString();
-    const res = await fetch(url(`/analysis/jobs/${jobId}${q ? `?${q}` : ""}`), {
-      signal: watch?.signal,
-    });
-    return json<AnalysisJobResponse>(res);
-  },
+  // LONG POLL, NOT A TICK. Passing the `rev` from the previous response plus
+  // a `wait` makes the backend hold the request open until the job actually
+  // moves, then answer at once -- so a completed scraped URL reaches the screen about
+  // a tenth of a second after it is written, instead of on the next interval,
+  // and an idle job costs one request per wait window rather than one every
+  // two seconds. Omit both and this is the plain immediate snapshot it has
+  // always been. See backend/shared/live_poll.py.
+    getJob: async (
+      jobId: string,
+      watch?: { rev?: string; wait?: number; signal?: AbortSignal },
+    ): Promise<AnalysisJobResponse> => {
+      const p = new URLSearchParams();
+      if (watch?.rev) p.set("rev", watch.rev);
+      if (watch?.wait) p.set("wait", String(watch.wait));
+      const q = p.toString();
+      const res = await fetch(url(`${prefix}/analysis/jobs/${jobId}${q ? `?${q}` : ""}`), {
+        signal: watch?.signal,
+      });
+      return json<AnalysisJobResponse>(res);
+    },
 
-  cancelJob: async (jobId: string): Promise<{ cancelled: boolean }> => {
-    const res = await post(`/analysis/jobs/${jobId}/cancel`, {});
-    return json<{ cancelled: boolean }>(res);
-  },
+    cancelJob: async (jobId: string): Promise<{ cancelled: boolean }> => {
+      const res = await post(`${prefix}/analysis/jobs/${jobId}/cancel`, {});
+      return json<{ cancelled: boolean }>(res);
+    },
 
-  getScreenshotUrl: (jobId: string, itemId: string): string => {
-    return url(`/analysis/jobs/${jobId}/items/${itemId}/screenshot`);
-  },
+    getScreenshotUrl: (jobId: string, itemId: string): string => {
+      return url(`${prefix}/analysis/jobs/${jobId}/items/${itemId}/screenshot`);
+    },
 
-  // ONE CLIENT'S results inside the retention window, newest first. What the
-  // workspace loads on mount, so a reload no longer costs the batch.
-  //
-  // `orgId` IS NOT OPTIONAL IN EFFECT. This call used to send no org_id at
-  // all, and the backend read a missing one as "no filter", so the workspace
-  // listed every client's analysis results under whichever client was open.
-  // Passing "" now means the no-client bucket, which is the right answer for
-  // a scratch run and never another client's work.
-  //
-  // EVERY PAGE, not just the first. One request stops at the server's
-  // 1000-row ceiling, and the rows past it simply never appeared while the
-  // counter still read "Showing N of N" -- a silent cut. Pages are walked
-  // until `total` is reached (or a page comes back empty), so the table's
-  // endless scroll really does reach the last saved result.
-  listResults: async (orgId: string): Promise<SavedResultPage> => {
-    const PAGE = 1000;
-    const org = encodeURIComponent(orgId || "");
-    let items: AnalysisItemData[] = [];
-    let page: SavedResultPage;
-    do {
-      const res = await fetch(url(`/analysis/results?limit=${PAGE}&offset=${items.length}&org_id=${org}`));
-      page = await json<SavedResultPage>(res);
-      items = items.concat(page.items);
-    } while (page.items.length > 0 && items.length < page.total);
-    return { ...page, items };
-  },
+    // ONE CLIENT'S results inside the retention window, newest first. What the
+    // workspace loads on mount, so a reload no longer costs the batch.
+    //
+    // `orgId` IS NOT OPTIONAL IN EFFECT. This call used to send no org_id at
+    // all, and the backend read a missing one as "no filter", so the workspace
+    // listed every client's analysis results under whichever client was open.
+    // Passing "" now means the no-client bucket, which is the right answer for
+    // a scratch run and never another client's work.
+    //
+    // EVERY PAGE, not just the first. One request stops at the server's
+    // 1000-row ceiling, and the rows past it simply never appeared while the
+    // counter still read "Showing N of N" -- a silent cut. Pages are walked
+    // until `total` is reached (or a page comes back empty), so the table's
+    // endless scroll really does reach the last saved result.
+    listResults: async (orgId: string): Promise<SavedResultPage> => {
+      const PAGE = 1000;
+      const org = encodeURIComponent(orgId || "");
+      let items: AnalysisItemData[] = [];
+      let page: SavedResultPage;
+      do {
+        const res = await fetch(url(`${prefix}/analysis/results?limit=${PAGE}&offset=${items.length}&org_id=${org}`));
+        page = await json<SavedResultPage>(res);
+        items = items.concat(page.items);
+      } while (page.items.length > 0 && items.length < page.total);
+      return { ...page, items };
+    },
 
-  // Addressed by result_id and served from storage, so it still resolves
-  // after the job that captured it is gone -- which is the whole reason a
-  // saved row can show its evidence at all.
-  getSavedScreenshotUrl: (resultId: string): string =>
-    url(`/analysis/results/${resultId}/screenshot`),
+    // Addressed by result_id and served from storage, so it still resolves
+    // after the job that captured it is gone -- which is the whole reason a
+    // saved row can show its evidence at all.
+    getSavedScreenshotUrl: (resultId: string): string =>
+      url(`${prefix}/analysis/results/${resultId}/screenshot`),
 
-  deleteResults: async (ids: string[]): Promise<{ deleted: number }> => {
-    const res = await post("/analysis/results/delete", { ids });
-    return json<{ deleted: number }>(res);
-  },
+    deleteResults: async (ids: string[]): Promise<{ deleted: number }> => {
+      const res = await post(`${prefix}/analysis/results/delete`, { ids });
+      return json<{ deleted: number }>(res);
+    },
 
-  // Clears THIS client's saved results only. Same reasoning as listResults:
-  // without the id this cleared every client's work from one button.
-  deleteAllResults: async (orgId: string): Promise<{ deleted: number }> => {
-    const res = await post("/analysis/results/delete", { all: true, org_id: orgId || "" });
-    return json<{ deleted: number }>(res);
-  },
+    // Clears THIS client's saved results only. Same reasoning as listResults:
+    // without the id this cleared every client's work from one button.
+    deleteAllResults: async (orgId: string): Promise<{ deleted: number }> => {
+      const res = await post(`${prefix}/analysis/results/delete`, { all: true, org_id: orgId || "" });
+      return json<{ deleted: number }>(res);
+    },
 
-  exportXlsx: async (filename: string, rows: Record<string, any>[]): Promise<Blob> => {
-    const res = await post("/analysis/export/xlsx", { filename, rows });
-    return blob(res);
-  },
-};
+    exportXlsx: async (filename: string, rows: Record<string, any>[]): Promise<Blob> => {
+      const res = await post(`${prefix}/analysis/export/xlsx`, { filename, rows });
+      return blob(res);
+    },
+  };
+}
+
+export type AnalysisApi = ReturnType<typeof createAnalysisApi>;
+
+export const analysisApi = createAnalysisApi();

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import types
+from pathlib import Path
 
 import pytest
 
@@ -270,7 +271,7 @@ class TestDiagnostics:
                                ("tiktok", "geoblocked"), ("twitter", "stalled")):
             where = diagnostics.stop_site(platform, code)
             path, line = where.rsplit(":", 1)
-            src = open(path, encoding="utf-8").read().splitlines()[int(line) - 1]
+            src = Path(path).read_text(encoding="utf-8").splitlines()[int(line) - 1]
             assert f'"{code}"' in src and "stopped" in src, (platform, code, src)
 
 

@@ -306,7 +306,8 @@ async def fetch(
     Content-Type before a single body byte is read, raising
     FastHttpWrongContentType when it does not match. It is there so a caller
     that only ever wants one kind of thing does not pay to download
-    something else first.
+    something else first. Non-200 responses to these requests return their
+    headers immediately so a slow error body cannot hide a Retry-After.
 
     Raises FastHttpTransportError when no answer was obtained, and
     FastHttpTooLarge when one was but it ran past the cap. Any HTTP status
@@ -341,7 +342,7 @@ async def fetch(
                 got = (hdrs.get("content-type") or "").split(";")[0].strip().lower()
                 if not got.startswith(expect_content_type):
                     raise FastHttpWrongContentType(got)
-            if not read_body:
+            if not read_body or (expect_content_type and status != 200):
                 # The `stream` context manager closes the response on the
                 # way out, which aborts the transfer. Nothing more is read.
                 return FastResponse(

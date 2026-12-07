@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
-  analysisApi,
   type AnalysisItemData,
   type AnalysisJobResponse,
 } from "../api/analysisApi";
+import { useAnalysisApi } from "../api/apiScope";
 import {
   DownloadIcon,
   AnalysisNavIcon,
@@ -14,20 +14,7 @@ import {
 } from "../components/AppIcons";
 import { AvatarImg } from "../components/AvatarImg";
 import { PlatformIcon } from "../components/PlatformIcon";
-import {
-  cancelAnalysis,
-  clearSession,
-  startAnalysis,
-  useAnalysisField,
-  setOrg,
-  mergedItems,
-  getSnapshot,
-  deleteSaved,
-  loadSaved,
-  toggleSelected,
-  setSelected,
-  watchJob,
-} from "../services/analysisSession";
+import { useAnalysisSession } from "../services/analysisSession";
 import { confirmAction } from "../utils/confirmAction";
 import { csvColumns, download, downloadBlob, rowsToCsv, rowsToTsv } from "../utils/download";
 import { formatElapsed, useLiveTimer } from "../utils/timeFormat";
@@ -614,6 +601,25 @@ interface Props {
 }
 
 export function AnalysisView({ resumeJobId, clientId = "" }: Props = {}) {
+  // WHICH WORKSPACE AND WHICH API. The client workspace on every client page;
+  // a separate one against /quick inside a Quick search (see QuickView.tsx).
+  // Both are stable for the life of the page, so every call below is
+  // exactly what it was when these were module imports.
+  const analysisApi = useAnalysisApi();
+  const {
+    cancelAnalysis,
+    clearSession,
+    startAnalysis,
+    useAnalysisField,
+    setOrg,
+    mergedItems,
+    getSnapshot,
+    deleteSaved,
+    loadSaved,
+    toggleSelected,
+    setSelected,
+    watchJob,
+  } = useAnalysisSession();
   // Every field below lives in services/analysisSession.ts, NOT in this
   // component. AnalysisView is unmounted whenever the analyst switches away
   // from Live Results (App.tsx swaps the whole page), and component state

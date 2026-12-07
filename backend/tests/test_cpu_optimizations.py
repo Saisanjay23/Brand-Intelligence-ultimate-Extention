@@ -131,9 +131,10 @@ class TestEveryPausedRequestIsAnswered:
 
 
 class TestUIFileCaching:
-    def test_assets_are_immutable_and_the_page_is_revalidated(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_assets_are_immutable_and_the_page_is_revalidated(self, tmp_path):
+        from httpx import ASGITransport, AsyncClient
         from starlette.applications import Starlette
-        from starlette.testclient import TestClient
 
         from backend.main import _UIFiles
 
@@ -142,7 +143,7 @@ class TestUIFileCaching:
         (tmp_path / "assets" / "index-abc123.js").write_text("x=1")
         app = Starlette()
         app.mount("/", _UIFiles(directory=str(tmp_path), html=True))
-        c = TestClient(app)
-        assert c.get("/").headers["cache-control"] == "no-cache"
-        assert c.get("/index.html").headers["cache-control"] == "no-cache"
-        assert "immutable" in c.get("/assets/index-abc123.js").headers["cache-control"]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/")).headers["cache-control"] == "no-cache"
+            assert (await client.get("/index.html")).headers["cache-control"] == "no-cache"
+            assert "immutable" in (await client.get("/assets/index-abc123.js")).headers["cache-control"]

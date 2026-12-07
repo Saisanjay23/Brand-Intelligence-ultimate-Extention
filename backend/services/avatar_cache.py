@@ -94,6 +94,51 @@ _DATA_URI_RE = re.compile(
 )
 
 
+def _image_evidence(
+    data: bytes, platform: str, url: str, want_embedding: bool,
+) -> tuple[Optional[dict], Optional[list], Optional[str]]:
+    # Decode off the event loop while GridFS stores the same immutable bytes.
+    try:
+        fp = fingerprint(data)
+    except Exception as e:
+        log.warning(f"avatar fingerprint error: {type(e).__name__}: {e}")
+        fp = None
+    vec = None
+    if want_embedding:
+        try:
+            vec = embed(data)
+        except Exception as e:
+            log.warning(f"avatar embed error: {type(e).__name__}: {e}")
+    placeholder = None
+    if platform:
+        if fp and default_avatar_match(platform, fp.phash, fp.dhash):
+            placeholder = "default-avatar-hash"
+        else:
+            try:
+                if is_generated_avatar(platform, url, data) is True:
+                    placeholder = "generated-avatar"
+            except Exception as e:
+                log.warning(f"generated-avatar check failed: {type(e).__name__}: {e}")
+    return fp.to_dict() if fp else None, vec, placeholder
+
+
+async def _store_with_evidence(
+    data: bytes, content_type: str, platform: str, url: str, want_embedding: bool,
+) -> tuple[str, Optional[dict], Optional[list], Optional[str]]:
+    # Drain both operations even if one fails, keeping each image inside its
+    # batch's concurrency budget while either operation is still outstanding.
+    sha, evidence = await asyncio.gather(
+        avatars_db.store(data, content_type),
+        asyncio.to_thread(_image_evidence, data, platform, url, want_embedding),
+        return_exceptions=True,
+    )
+    if isinstance(sha, BaseException):
+        raise sha
+    if isinstance(evidence, BaseException):
+        raise evidence
+    return sha, *evidence
+
+
 async def _cache_data_uri(
     url: str, *, want_embedding: bool = False,
 ) -> tuple[Optional[str], Optional[dict], Optional[list]]:
@@ -118,22 +163,11 @@ async def _cache_data_uri(
         return None, None, None
     mime = m.group("mime").lower()
     try:
-        sha = await avatars_db.store(raw, mime)
+        sha, fp, vec, _ = await _store_with_evidence(raw, mime, "", "", want_embedding)
+        return sha, fp, vec
     except Exception as e:  # noqa: BLE001 - never fatal
         log.warning(f"data: URI store error: {type(e).__name__}: {e}")
         return None, None, None
-    fp = None
-    try:
-        fp = await asyncio.to_thread(fingerprint, raw)
-    except Exception as e:  # noqa: BLE001 - never fatal
-        log.warning(f"avatar fingerprint error: {type(e).__name__}: {e}")
-    vec = None
-    if want_embedding:
-        try:
-            vec = await asyncio.to_thread(embed, raw)
-        except Exception as e:  # noqa: BLE001 - never fatal
-            log.warning(f"avatar embed error: {type(e).__name__}: {e}")
-    return sha, (fp.to_dict() if fp else None), vec
 
 
 def is_same_avatar_asset(old_url: str, new_url: str) -> bool:
@@ -156,7 +190,7 @@ def is_same_avatar_asset(old_url: str, new_url: str) -> bool:
 
 async def cache_one(
     url: str, retries: int = 1, *, want_embedding: bool = False,
-    platform: str = "", gone: Optional[set[str]] = None,
+    platform: str = "", gone: Optional[set[str]] = None, deferred: Optional[set[str]] = None,
 ) -> tuple[Optional[str], Optional[dict], Optional[list], Optional[str]]:
     """Fetch, store and fingerprint one avatar
     -> (sha256, fingerprint, embedding, placeholder).
@@ -186,9 +220,8 @@ async def cache_one(
     not decodable as an image. The caller keeps the live URL it had.
 
     Includes a bounded retry for transient network / CDN blips (502/503/timeout).
-    A 4xx is not retried: the CDN has said the URL is dead (see
-    ImageFetchError.gone), and `url` is added to `gone` when one is passed
-    so the caller can record it.
+    Permanent refusals go into `gone`. A host-requested pause goes into
+    `deferred` and leaves the image eligible for a later backfill.
 
     Supports `data:` URIs (Telegram's inline base64 avatars) in addition to
     regular HTTPS URLs.
@@ -211,40 +244,12 @@ async def cache_one(
     for attempt in range(retries + 1):
         try:
             img = await asyncio.wait_for(fetch_image(url), timeout=PER_IMAGE_TIMEOUT_SEC)
-            sha = await avatars_db.store(img.data, img.content_type)
-            try:
-                fp = await asyncio.to_thread(fingerprint, img.data)
-            except Exception as e:                   # noqa: BLE001 - never fatal
-                # A picture we cannot fingerprint is still a picture worth
-                # keeping: the cached bytes are what fixes the expiring-card
-                # problem, and the logo signal is a bonus on top.
-                log.warning(f"avatar fingerprint error: {type(e).__name__}: {e}")
-                fp = None
-            vec = None
-            if want_embedding:
-                # ~70ms, and only asked for when the client has reference
-                # logos to compare against -- which is nobody until an
-                # analyst opts in. Same thread rule as the fingerprint.
-                try:
-                    vec = await asyncio.to_thread(embed, img.data)
-                except Exception as e:               # noqa: BLE001 - never fatal
-                    log.warning(f"avatar embed error: {type(e).__name__}: {e}")
-            # Same thread rule as the fingerprint: Pillow decoding is
-            # CPU-bound and this task shares its loop with a running sweep.
-            placeholder: Optional[str] = None
-            if platform:
-                if fp and default_avatar_match(platform, fp.phash, fp.dhash):
-                    placeholder = "default-avatar-hash"
-                else:
-                    try:
-                        if await asyncio.to_thread(
-                            is_generated_avatar, platform, url, img.data,
-                        ) is True:
-                            placeholder = "generated-avatar"
-                    except Exception as e:           # noqa: BLE001 - never fatal
-                        log.warning(f"generated-avatar check failed: {type(e).__name__}: {e}")
-            return sha, (fp.to_dict() if fp else None), vec, placeholder
+            return await _store_with_evidence(img.data, img.content_type, platform, url, want_embedding)
         except (ImageFetchError, asyncio.TimeoutError) as e:
+            if isinstance(e, ImageFetchError) and (e.upstream == 429 or e.retry_after_s is not None):
+                if deferred is not None:
+                    deferred.add(url)
+                return None, None, None, None
             if isinstance(e, ImageFetchError) and e.gone:
                 if gone is not None:
                     gone.add(url)
@@ -282,8 +287,9 @@ async def cache_for_profiles(
     found and saved its profiles -- the pictures are an enhancement to rows
     that are correct without them.
     """
+    items = tuple(items)  # Used again when attaching the evidence to scored rows.
     targets: list[tuple[str, str, str]] = []       # (url, entity_id, image_url)
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for it in items:
         img = (it.get("profile_image_url") or "").strip()
         url = (it.get("url") or "").strip()
@@ -309,7 +315,7 @@ async def cache_for_profiles(
         # any other, so without the cached bytes those cards go blank
         # overnight and show the initial-letter fallback instead of the
         # silhouette the platform actually shows.
-        key = f"{url}\n{img}"
+        key = (url, img)
         if key in seen:
             continue
         seen.add(key)
@@ -354,29 +360,27 @@ async def cache_for_profiles(
     # for a new URL, not another try at this one.
     gone_urls: set[str] = set()
     gone: dict[str, int] = {}
-    # What landed, keyed by profile URL, so the logo pass below runs over
-    # this batch without re-reading anything from Mongo.
-    landed: dict[str, tuple[str, Optional[dict], Optional[list]]] = {}
+    deferred_urls: set[str] = set()
+    deferred: dict[str, int] = {}
+    # Each profile retains the evidence for the specific image it requested.
+    landed: dict[tuple[str, str], tuple[str, Optional[dict], Optional[list]]] = {}
+
+    async def fetch_asset(image_url: str):
+        async with sem:
+            return await cache_one(
+                image_url, want_embedding=want_embedding, platform=platform,
+                gone=gone_urls, deferred=deferred_urls,
+            )
+
+    # Only the exact image URL shares a task. Each profile still writes and
+    # scores its own evidence, including when another profile's write fails.
+    fetches: dict[str, asyncio.Task] = {}
 
     async def one(url: str, entity_id: str, image_url: str) -> None:
         nonlocal stored
-        async with sem:
-            sha, fp, vec, placeholder = await cache_one(
-                image_url, want_embedding=want_embedding, platform=platform,
-                gone=gone_urls,
-            )
-        if not sha and image_url not in gone_urls:
-            # RETRIED ONCE, because the commonest failure here is transient
-            # (a CDN hiccup, a connection reset under four-way concurrency)
-            # and the URL that would let us try again later expires within
-            # hours. One retry is the difference between recovering now and
-            # losing the picture for good. Not for a 4xx: that answer does
-            # not change on a second asking.
-            async with sem:
-                sha, fp, vec, placeholder = await cache_one(
-                    image_url, want_embedding=want_embedding, platform=platform,
-                    gone=gone_urls,
-                )
+        if image_url not in fetches:
+            fetches[image_url] = asyncio.create_task(fetch_asset(image_url))
+        sha, fp, vec, placeholder = await fetches[image_url]
         if not sha:
             host = _host_of(image_url)
             if image_url in gone_urls:
@@ -387,12 +391,18 @@ async def cache_for_profiles(
                     )
                 except Exception as e:           # noqa: BLE001 - never fatal
                     log.warning(f"avatar gone-mark failed: {type(e).__name__}: {e}")
+            elif image_url in deferred_urls:
+                deferred[host] = deferred.get(host, 0) + 1
             else:
                 failed[host] = failed.get(host, 0) + 1
             return
         try:
+            # Stored hashes mark the picture as processed on the next pass.
+            # A placeholder's pixel verdict must land before that marker.
+            combined = bool(not placeholder and isinstance(fp, dict) and fp.get("phash") and fp.get("dhash"))
+            evidence = {"fingerprint": fp, "embedding": vec} if combined else {}
             ok = await profiles_db.set_avatar_sha(
-                client_id, platform, sha, url=url, entity_id=entity_id,
+                client_id, platform, sha, url=url, entity_id=entity_id, **evidence,
             )
             # WHAT THE SWEEP COULD NOT KNOW. Discovery decides `has_logo`
             # from the URL alone, because it must never download an image.
@@ -419,7 +429,7 @@ async def cache_for_profiles(
                     client_id, platform, False, url=url, entity_id=entity_id,
                     strength=logo_verdict.PIXELS, source=placeholder,
                 )
-            if fp:
+            if fp and not combined:
                 await profiles_db.set_avatar_fingerprint(
                     client_id, platform, fp["phash"], fp["dhash"],
                     url=url, entity_id=entity_id, embedding=vec,
@@ -427,7 +437,7 @@ async def cache_for_profiles(
         except Exception as e:                   # noqa: BLE001 - never fatal
             log.warning(f"avatar sha write failed: {type(e).__name__}: {e}")
             return
-        landed[url] = (sha, fp, vec)
+        landed[(url, image_url)] = (sha, fp, vec)
         if ok:
             stored += 1
 
@@ -450,6 +460,10 @@ async def cache_for_profiles(
             f"hours, so those cards will fall back to a letter circle permanently. "
             f"Run the avatar backfill for this client to recover them.")
 
+    if deferred:
+        detail = ", ".join(f"{n} from {host}" for host, n in sorted(deferred.items()))
+        log.info(f"avatar cache: {sum(deferred.values())} profile picture(s) "
+                 f"deferred by image-host rate limits ({detail})")
     if failed:
         detail = ", ".join(f"{n} from {host}" for host, n in sorted(failed.items()))
         log.error(
@@ -471,11 +485,11 @@ async def cache_for_profiles(
     try:
         scored = []
         for it in items:
-            u = (it.get("url") or "").strip()
-            if u in landed:
-                scored.append({**it, "avatar_sha": landed[u][0],
-                               "avatar_fingerprint": landed[u][1],
-                               "avatar_embedding": landed[u][2]})
+            key = ((it.get("url") or "").strip(), (it.get("profile_image_url") or "").strip())
+            if key in landed:
+                sha, fp, vec = landed[key]
+                scored.append({**it, "avatar_sha": sha, "avatar_fingerprint": fp,
+                               "avatar_embedding": vec})
         if scored:
             hits = await logo_match.match_profiles(client_id, platform, scored)
             if hits:

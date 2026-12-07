@@ -57,6 +57,7 @@ from typing import Any, Optional
 
 from bson.binary import Binary
 
+from backend.database import storage_scope
 from backend.database.connection import db
 from backend.shared.logging import get_logger
 
@@ -189,7 +190,7 @@ async def save(
         # analyst lost the reading and its screenshot to a non-result. The
         # good row stays as it was (and keeps its own expiry, since that is
         # when it was read); the failed attempt is noted on it.
-        kept = await db()[RESULTS].update_one(
+        kept = await db()[storage_scope.name(RESULTS)].update_one(
             {"_id": rid, "status": "done", **_live()},
             {"$set": {"last_failed_attempt": {
                 "error": str(item.get("error") or ""),
@@ -202,12 +203,12 @@ async def save(
                      f"good reading was kept rather than replaced")
             return rid
 
-    await db()[RESULTS].replace_one({"_id": rid}, doc, upsert=True)
+    await db()[storage_scope.name(RESULTS)].replace_one({"_id": rid}, doc, upsert=True)
     if not screenshot:
         # The previous reading's image must not outlive its row and be
         # mistaken for this one's evidence.
         try:
-            await db()[SCREENSHOTS].delete_one({"_id": rid})
+            await db()[storage_scope.name(SCREENSHOTS)].delete_one({"_id": rid})
         except Exception as e:                         # noqa: BLE001
             log.warning(f"could not drop the old screenshot for {url}: {type(e).__name__}: {e}")
 
@@ -220,12 +221,12 @@ async def save(
             )
         else:
             try:
-                await db()[SCREENSHOTS].replace_one(
+                await db()[storage_scope.name(SCREENSHOTS)].replace_one(
                     {"_id": rid},
                     {"_id": rid, "png": Binary(screenshot), "expires_at": expires_at},
                     upsert=True,
                 )
-                await db()[RESULTS].update_one({"_id": rid}, {"$set": {"has_screenshot": True}})
+                await db()[storage_scope.name(RESULTS)].update_one({"_id": rid}, {"$set": {"has_screenshot": True}})
             except Exception as e:
                 # Never fatal: the reading is saved, only its evidence is not.
                 log.warning(f"could not store analysis screenshot for {url}: {type(e).__name__}: {e}")
@@ -262,7 +263,7 @@ async def find(
     if job_id:
         q["job_id"] = job_id
 
-    coll = db()[RESULTS]
+    coll = db()[storage_scope.name(RESULTS)]
     total = await coll.count_documents(q)
     cur = coll.find(q).sort("analysed_at_dt", -1).skip(max(0, offset)).limit(max(1, min(limit, 1000)))
     return [_clean(d) async for d in cur], total
@@ -276,7 +277,7 @@ async def get_screenshot(rid: str) -> Optional[bytes]:
     """
     if not rid:
         return None
-    doc = await db()[SCREENSHOTS].find_one({"_id": rid, **_live()})
+    doc = await db()[storage_scope.name(SCREENSHOTS)].find_one({"_id": rid, **_live()})
     if not doc:
         return None
     png = doc.get("png")
@@ -286,7 +287,7 @@ async def get_screenshot(rid: str) -> Optional[bytes]:
 async def stats() -> dict:
     """What is being held right now -- for /stats, and for answering "did
     the retention actually delete anything"."""
-    coll = db()[RESULTS]
+    coll = db()[storage_scope.name(RESULTS)]
     live = await coll.count_documents(_live())
     # Everything the TTL monitor has not swept yet. A persistently non-zero
     # gap means the TTL index is missing or disabled, which is exactly the
@@ -311,8 +312,8 @@ async def delete_many(ids: list[str]) -> int:
     wanted = [i for i in (ids or []) if i]
     if not wanted:
         return 0
-    res = await db()[RESULTS].delete_many({"_id": {"$in": wanted}})
-    await db()[SCREENSHOTS].delete_many({"_id": {"$in": wanted}})
+    res = await db()[storage_scope.name(RESULTS)].delete_many({"_id": {"$in": wanted}})
+    await db()[storage_scope.name(SCREENSHOTS)].delete_many({"_id": {"$in": wanted}})
     return res.deleted_count
 
 
@@ -332,18 +333,18 @@ async def delete_all(*, org_id: str = "", platform: str = "", any_org: bool = Fa
         q["platform"] = platform
 
     if not q:
-        res = await db()[RESULTS].delete_many({})
-        await db()[SCREENSHOTS].delete_many({})
+        res = await db()[storage_scope.name(RESULTS)].delete_many({})
+        await db()[storage_scope.name(SCREENSHOTS)].delete_many({})
         return res.deleted_count
 
     # Scoped: the screenshots collection carries no org/platform of its own
     # (it is keyed by result id and nothing else), so the ids have to be
     # resolved before the rows they belong to are gone.
-    doomed = [d["_id"] async for d in db()[RESULTS].find(q, {"_id": 1})]
+    doomed = [d["_id"] async for d in db()[storage_scope.name(RESULTS)].find(q, {"_id": 1})]
     if not doomed:
         return 0
-    res = await db()[RESULTS].delete_many({"_id": {"$in": doomed}})
-    await db()[SCREENSHOTS].delete_many({"_id": {"$in": doomed}})
+    res = await db()[storage_scope.name(RESULTS)].delete_many({"_id": {"$in": doomed}})
+    await db()[storage_scope.name(SCREENSHOTS)].delete_many({"_id": {"$in": doomed}})
     return res.deleted_count
 
 
@@ -360,9 +361,9 @@ async def ensure_indexes() -> None:
     a policy applied to a creation date -- so changing RETENTION_HOURS
     affects new results and leaves already-promised expiries alone.
     """
-    await db()[RESULTS].create_index("expires_at", expireAfterSeconds=0, name="ttl_expires_at")
-    await db()[SCREENSHOTS].create_index("expires_at", expireAfterSeconds=0, name="ttl_expires_at")
+    await db()[storage_scope.name(RESULTS)].create_index("expires_at", expireAfterSeconds=0, name="ttl_expires_at")
+    await db()[storage_scope.name(SCREENSHOTS)].create_index("expires_at", expireAfterSeconds=0, name="ttl_expires_at")
     # The listing's own sort, so "newest first" does not become a collection
     # scan once a busy day has filled this up.
-    await db()[RESULTS].create_index([("analysed_at_dt", -1)], name="analysed_desc")
-    await db()[RESULTS].create_index([("org_id", 1), ("analysed_at_dt", -1)], name="org_analysed")
+    await db()[storage_scope.name(RESULTS)].create_index([("analysed_at_dt", -1)], name="analysed_desc")
+    await db()[storage_scope.name(RESULTS)].create_index([("org_id", 1), ("analysed_at_dt", -1)], name="org_analysed")

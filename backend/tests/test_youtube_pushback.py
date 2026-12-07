@@ -381,12 +381,43 @@ GENERATED = "https://yt3.ggpht.com/ytc/AIdro_abc=s88"
 
 class TestAvatarThrottle:
     @pytest.mark.asyncio
+    async def test_host_pause_is_shared_with_the_image_cache(self, monkeypatch):
+        from backend.shared import imagefetch
+
+        other_host = GENERATED.replace("yt3.ggpht.com", "yt3.ytimg.com")
+        requests = []
+
+        def unavailable(req, **kwargs):
+            requests.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 429, "slow down",
+                                         {"Retry-After": "600"}, io.BytesIO())
+
+        monkeypatch.setattr(YA, "_avatar_urlopen", unavailable)
+        sc = _scraper(None)
+        for url in (GENERATED, GENERATED, other_host):
+            row = Row(url="u", target="t")
+            YA.Scraper.fill(row, _channel(pic=url))
+            await sc._confirm_avatar(row)
+            assert row.has_custom_pic is None
+        assert len(requests) == 1   # A real YouTube throttle stops all avatar checks in this batch.
+        imagefetch.check_image_host("yt3.ytimg.com")
+        with pytest.raises(imagefetch.ImageFetchError) as paused:
+            imagefetch.check_image_host("yt3.ggpht.com")
+        assert 590 < paused.value.retry_after_s <= 600
+        next_batch = _scraper(None)
+        row = Row(url="u", target="t")
+        YA.Scraper.fill(row, _channel(pic=GENERATED))
+        await next_batch._confirm_avatar(row)
+        assert row.has_custom_pic is None
+        assert len(requests) == 1
+
+    @pytest.mark.asyncio
     async def test_a_throttled_avatar_is_unknown_and_stops_further_fetches(self, monkeypatch):
         fetches = []
 
         def _read(uri):
             fetches.append(uri)
-            raise YA._AvatarThrottled("avatar fetch answered too many requests")
+            raise YA._AvatarThrottled.from_response(uri)
         sc = _scraper(None)
         monkeypatch.setattr(sc, "_read_avatar", _read)
         rows = []
@@ -402,15 +433,20 @@ class TestAvatarThrottle:
         assert _gov().last_signal.kind == THROTTLED
 
     @pytest.mark.asyncio
-    async def test_an_ordinary_avatar_failure_keeps_fill(self, monkeypatch):
+    @pytest.mark.parametrize("http_error", [False, True], ids=["timeout", "missing-image"])
+    async def test_an_ordinary_avatar_failure_keeps_fill(self, monkeypatch, http_error):
+        error = _http_error(404, "", GENERATED) if http_error else TimeoutError("slow")
+
         def _read(uri):
-            raise TimeoutError("slow")
+            raise error
         sc = _scraper(None)
         monkeypatch.setattr(sc, "_read_avatar", _read)
         r = Row(url="u", target="t")
         YA.Scraper.fill(r, _channel(pic=GENERATED))
         await sc._confirm_avatar(r)
         assert r.has_custom_pic is True and _gov().total == 0
+        if http_error:
+            assert error.closed
 
     @pytest.mark.parametrize("code,url", [
         (429, GENERATED),
@@ -419,13 +455,15 @@ class TestAvatarThrottle:
     def test_read_avatar_names_a_throttle(self, monkeypatch, code, url):
         def _urlopen(*_a, **_k):
             raise _http_error(code, "", url)
-        monkeypatch.setattr(YA.urllib.request, "urlopen", _urlopen)
+        monkeypatch.setattr(YA, "_avatar_urlopen", _urlopen)
         with pytest.raises(YA._AvatarThrottled):
             YA.Scraper._read_avatar(GENERATED)
 
     def test_read_avatar_passes_other_errors_through(self, monkeypatch):
         def _urlopen(*_a, **_k):
             raise _http_error(404, "", GENERATED)
-        monkeypatch.setattr(YA.urllib.request, "urlopen", _urlopen)
-        with pytest.raises(urllib.error.HTTPError):
+        monkeypatch.setattr(YA, "_avatar_urlopen", _urlopen)
+        with pytest.raises(urllib.error.HTTPError) as error:
             YA.Scraper._read_avatar(GENERATED)
+        with error.value as response:
+            assert response.code == 404

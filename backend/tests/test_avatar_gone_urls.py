@@ -123,8 +123,8 @@ class TestTheBatchRecordsIt:
              patch.object(cache.logos_db, "has_any", AsyncMock(return_value=False)):
             await cache.cache_for_profiles("c1", "youtube", items)
         note.assert_not_awaited()
-        # Both retry layers still apply to a blip: 2 tries x 2 passes.
-        assert fetch.await_count == 4
+        # cache_one owns the single transient retry for the entire batch.
+        assert fetch.await_count == 2
 
 
 class TestTheHourlyRetryStops:

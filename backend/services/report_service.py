@@ -355,6 +355,14 @@ def spawn_client_report(client_id: str) -> Optional[asyncio.Task]:
     """
     if not client_id:
         return None
+    # A QUICK SEARCH IS NOT A CLIENT. Its sweep finishes through the same
+    # runner as a client's, but a sweep report is a client deliverable --
+    # mailing one headed "quick-3f9a..." to the report list would be noise
+    # at best. Engine failure alerts are NOT suppressed: a broken platform
+    # is just as broken during a quick search.
+    from backend.database import storage_scope
+    if storage_scope.is_quick():
+        return None
 
     async def run() -> None:
         try:

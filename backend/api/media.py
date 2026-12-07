@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from typing import Optional
 
@@ -153,7 +154,10 @@ async def avatar(
     try:
         img = await fetch_image(url)
     except ImageFetchError as e:
-        return _err(e.status, e.detail)
+        response = _err(e.status, e.detail)
+        if e.retry_after_s is not None:
+            response.headers["Retry-After"] = str(math.ceil(e.retry_after_s))
+        return response
 
     # BEHIND THE RESPONSE, never in front of it. The analyst is waiting for
     # this image; keeping a copy must not add a database round trip to the

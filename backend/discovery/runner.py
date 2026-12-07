@@ -26,17 +26,22 @@ external client has one integration pattern to implement, not two.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import time
 import uuid
 import weakref
 from collections import Counter, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from pymongo.errors import PyMongoError
+
 from backend.config.settings import settings
 from backend.database.repositories import coverage_repository as coverage_db
+from backend.database.repositories import discovery_job_repository as receipts
 from backend.database.repositories import new_window_repository as new_window_db
 from backend.database.repositories import profile_repository as profiles_db
 from backend.database.repositories import telemetry_repository as telemetry_db
@@ -49,6 +54,7 @@ from backend.shared import diagnostics
 from backend.shared import keywords as kw_groups
 from backend.shared import logo_verdict
 from backend.shared import resilience
+from backend.shared.errors import ConflictError, StorageUnavailableError
 from backend.shared.job_store import JobStore
 from backend.shared.logging import get_logger
 from backend.shared.models.row import Row
@@ -106,6 +112,7 @@ MAX_JOBS = 200
 JOB_TTL_SECONDS = 6 * 3600
 
 QUEUED, RUNNING, DONE, CANCELLED, FAILED = "queued", "running", "done", "cancelled", "failed"
+_PROGRESS_CHECKPOINT_INTERVAL_S = 0.25
 _TERMINAL = frozenset({DONE, CANCELLED, FAILED})
 
 # Each platform's engine understands only its own tab vocabulary, so every
@@ -990,6 +997,16 @@ class DiscoveryJob:
     # and leaving a card showing the verdict the pixels already overturned.
     avatar_updates: int = 0
     avatars_settling: bool = False
+    durable: bool = False
+    resuming: bool = False
+    resume_scope: Optional[dict[str, list[dict]]] = None
+    settled_cells: dict[tuple[str, str, str, str], dict] = field(default_factory=dict, repr=False)
+    paused_seconds: float = 0.0
+    checkpoint_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    checkpoint_dirty: bool = False
+    next_progress_checkpoint: float = 0.0
+    checkpoint_now: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    terminal_saved: bool = False
 
     def track_avatar_task(self, task: Any) -> None:
         """Hold a spawned avatar batch and count it when it lands."""
@@ -1023,6 +1040,7 @@ class DiscoveryJob:
     def to_dict(self) -> dict:
         now = time.time()
         elapsed = (self.finished_at_ts or now) - self.started_at_ts if self.started_at_ts else 0.0
+        elapsed = max(0.0, elapsed - self.paused_seconds)
 
         # Calculate dynamic ETA based on rolling average duration per sweep across completed items
         remaining_units = max(0, self.total - self.completed)
@@ -1053,15 +1071,315 @@ class DiscoveryJob:
         }
 
 
+_StartTask = asyncio.Task[dict]
+
+
 class DiscoveryRunner:
-    """Owns every live discovery job. Process-wide, bounded, in memory --
-    the JOBS are in memory; the RESULTS they produce are in MongoDB and
-    outlive both the job and the process."""
+    """Runs live scans in memory. Keyed admissions and poll snapshots survive in MongoDB."""
 
     def __init__(self) -> None:
+        self._owner = uuid.uuid4().hex
+        self._shutting_down = False
+        self._recovery_done = False
+        self._recovery_lock = asyncio.Lock()
+        self._durable_tasks: dict[str, asyncio.Task] = {}
+        self._starts: dict[tuple[str, str], tuple[bytes, _StartTask]] = {}
         self._store: JobStore[DiscoveryJob] = JobStore(
             max_jobs=MAX_JOBS, ttl_seconds=JOB_TTL_SECONDS, terminal_statuses=_TERMINAL,
         )
+
+    @staticmethod
+    def acceptance(job: DiscoveryJob, skipped: dict[str, str]) -> dict:
+        return {
+            "job_id": job.id, "status": job.status, "poll_url": f"/discovery/jobs/{job.id}",
+            "platforms_queued": [p for p, s in job.platforms.items() if s.status != "skipped"],
+            "skipped": [{"value": p, "reason": reason} for p, reason in skipped.items()],
+        }
+
+    @staticmethod
+    def _manifest(job: DiscoveryJob) -> dict:
+        # Keyword permutations often share a parent's entire matching vocabulary.
+        # Store each target once so a large group does not grow quadratically.
+        indexes: dict[kw_groups.MatchTarget, int] = {}
+        plan = []
+        for item in job.keyword_plan:
+            target_ids = [indexes.setdefault(t, len(indexes)) for t in item.targets]
+            plan.append({"search": item.search, "kw_type": item.kw_type, "targets": target_ids})
+        return {"version": 1, "targets": [asdict(t) for t in indexes],
+                "keyword_plan": plan, "tabs": job.tabs, "scope": job.resume_scope}
+
+    @staticmethod
+    def _restore_job(doc: dict, options: dict) -> DiscoveryJob:
+        manifest, state = doc["manifest"], doc["state"]
+        targets = [kw_groups.MatchTarget(t["parent"], tuple(t["terms"])) for t in manifest["targets"]]
+        plan = [kw_groups.KeywordPlan(p["search"], p["kw_type"], tuple(targets[i] for i in p["targets"]))
+                for p in manifest["keyword_plan"]]
+        job = DiscoveryJob(id=doc["job_id"], group_id=doc["group_id"], keyword_plan=plan,
+                           tabs=manifest["tabs"], resume_scope=manifest["scope"], durable=True, resuming=True,
+                           only_owed=options.get("only_owed", False), notify_failures=options.get("notify_failures", True),
+                           new_window_ts=options.get("new_window_since"), started_at=state.get("started_at"),
+                           started_at_ts=state.get("started_at_ts"), avatar_updates=state.get("avatar_updates", 0))
+        if job.started_at_ts is not None:
+            job.paused_seconds = max(0, time.time() - job.started_at_ts - (state.get("elapsed_seconds") or 0))
+        for row in state["platforms"]:
+            platform = PlatformSweep(row["platform"], row["display_name"], keywords_total=row["keywords_total"],
+                                     started_at_ts=row.get("started_at_ts"))
+            # A platform that stopped by its own policy must not be restarted
+            # just because another platform was interrupted.
+            if row["status"] in {"skipped", "failed", "partial"}:
+                platform.status, platform.note = row["status"], row.get("note", "")
+                platform.finished_at_ts = row.get("finished_at_ts")
+            job.platforms[platform.platform] = platform
+        record_fields = {f.name for f in fields(CompletedSweep)}
+        for saved in doc["completed_cells"].values():
+            cell = (saved["platform"], saved["kw_type"], saved["search"].strip().lower(), saved["tab"])
+            job.settled_cells[cell] = saved
+            entry = CompletedSweep(**{k: v for k, v in saved.items() if k in record_fields})
+            job.history.append(entry)
+            platform = job.platforms[entry.platform]
+            platform.keywords_done += 1
+            platform.found += entry.hits_found
+            platform.new += entry.hits_new
+            job.found += entry.hits_found
+            job.new += entry.hits_new
+        job.new_window_marked = bool(job.new)
+        job.message = "Resuming remaining searches after server restart."
+        return job
+
+    def _dispatch(self, job: DiscoveryJob, ready: list[str], max_results: int, max_seconds: Optional[float],
+                  individual: dict, domain: dict, tab_limits: dict) -> None:
+        execute = self._run_keyed if job.durable else self._run
+        job.task = asyncio.create_task(execute(job, ready, max_results, max_seconds, individual, domain, tab_limits))
+        if job.durable:
+            self._durable_tasks[job.id] = job.task
+            job.task.add_done_callback(lambda _: self._durable_tasks.pop(job.id, None))
+
+    async def shutdown(self) -> None:
+        """Stop local work before closing Mongo. The next process owns recovery."""
+        self._shutting_down = True
+        if self._starts:
+            await asyncio.gather(*(task for _, task in list(self._starts.values())), return_exceptions=True)
+        tasks = tuple(self._durable_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _resume(self, doc: dict, options: dict) -> dict:
+        job = self._restore_job(doc, options)
+        ready = [pid for pid in job.tabs if job.platforms[pid].status == "pending"]
+        if not job.started_at and not job.settled_cells:
+            # The admission was saved before the worker's first checkpoint.
+            # Complete normal dispatch, including skipped-platform bookkeeping.
+            job.resuming = doc["status"] == "resuming"
+            job.message = "Preparing saved discovery job."
+            skipped = {row["value"]: row["reason"] for row in doc["accepted"]["skipped"]}
+            await self._start_prepared(job, ready, skipped, options.get("facebook_tabs"),
+                                       options.get("max_results", 0), options.get("max_seconds"),
+                                       options.get("platform_limits_individual"), options.get("platform_limits_domain"),
+                                       options.get("platform_tab_limits"))
+            return self.acceptance(job, skipped)
+        await self._store.put(job)
+        self._dispatch(job, ready, options.get("max_results", 0), options.get("max_seconds"),
+                       options.get("platform_limits_individual") or {}, options.get("platform_limits_domain") or {},
+                       options.get("platform_tab_limits") or {})
+        return {**doc["accepted"], "status": job.status}
+
+    async def start_once(self, request_id: str, **options: Any) -> dict:
+        """Claim this client action durably before dispatching any searches."""
+        key = (options["group_id"], request_id)
+        signature = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).digest()
+        if entry := self._starts.get(key):
+            previous, task = entry
+            if previous != signature:
+                raise ConflictError("This Idempotency-Key was already used with different scan settings.")
+            return await asyncio.shield(task)
+
+        async def launch() -> dict:
+            try:
+                doc, created = await receipts.reserve(*key, signature, uuid.uuid4().hex, options, self._owner)
+                job_id = doc["job_id"]
+                if not created:
+                    if doc["fingerprint"] != signature:
+                        raise ConflictError("This Idempotency-Key was already used with different scan settings.")
+                    if doc["owner"] != self._owner and doc["status"] in (*receipts.ACTIVE, "pausing") and not self._recovery_done:
+                        # The API can receive its first retry while the storage
+                        # bootstrap is still creating indexes in the background.
+                        await self.recover_interrupted()
+                        doc = await receipts.get(job_id)
+                        if doc is None:
+                            raise StorageUnavailableError("Discovery recovery is in progress. Retry with the same key.")
+                    if doc["status"] in {"paused", "paused_start"}:
+                        claim = receipts.claim_resume if doc["status"] == "paused" else receipts.claim_start
+                        winner = await claim(job_id, doc["owner"], self._owner)
+                        doc = winner or await receipts.get(job_id)
+                        if doc is None or doc["status"] in {"paused", "paused_start"}:
+                            raise StorageUnavailableError("Discovery recovery is in progress. Retry with the same key.")
+                    if (doc["status"] == "resuming" and doc["owner"] == self._owner
+                            and job_id not in self._durable_tasks and await self.get(job_id) is None):
+                        restored = await receipts.load_resume(job_id, self._owner)
+                        if restored is None:
+                            raise StorageUnavailableError("Discovery recovery changed owner. Retry with the same key.")
+                        return await self._resume(restored, options)
+                    if doc["status"] == "starting" and doc["owner"] != self._owner:
+                        raise StorageUnavailableError("This discovery request is being admitted. Retry with the same key.")
+                if not created and doc["status"] != "starting":
+                    state = doc["state"]
+                    if doc["owner"] == self._owner and state["status"] not in _TERMINAL:
+                        local = await self.get(doc["job_id"])
+                        if local is not None and local.status in _TERMINAL and not local.avatars_settling:
+                            await self._checkpoint(local)
+                            if local.terminal_saved:
+                                state = local.to_dict()
+                        elif local is None and doc["status"] == QUEUED and job_id not in self._durable_tasks:
+                            if doc.get("manifest"):
+                                restored = await receipts.load_resume(job_id, self._owner, status=QUEUED)
+                                if restored is None:
+                                    raise StorageUnavailableError("Discovery state changed. Retry with the same key.")
+                                return await self._resume(restored, options)
+                            await self._close_interrupted(doc, "Discovery was interrupted before dispatch.")
+                    accepted = doc["accepted"] or {
+                        "job_id": doc["job_id"], "poll_url": f"/discovery/jobs/{doc['job_id']}",
+                        "platforms_queued": [], "skipped": [],
+                    }
+                    return {**accepted, "status": state["status"]}
+                try:
+                    job, skipped = await self.start(**options, durable_id=job_id)
+                except BaseException:
+                    # The conditional delete only releases a pre-dispatch reservation.
+                    # An ambiguous acknowledgement of a committed admission keeps its ID.
+                    if not doc.get("recovering_start"):
+                        await receipts.release_failed_start(job_id, self._owner)
+                    raise
+                return self.acceptance(job, skipped)
+            except PyMongoError as exc:
+                raise StorageUnavailableError("Discovery request storage is unavailable. Retry with the same key.") from exc
+            finally:
+                self._starts.pop(key, None)
+
+        # Reserve the key before yielding to database reads or readiness checks.
+        # A disconnected HTTP client must not cancel an accepted start.
+        task = asyncio.create_task(launch())
+        self._starts[key] = (signature, task)
+        # Observe launch errors even if every HTTP waiter has already disconnected.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+
+    async def _checkpoint(self, job: DiscoveryJob, *, background: bool = False) -> None:
+        """Save the latest progress in a burst, flushing immediately for acknowledgements."""
+        if not job.durable or job.terminal_saved:
+            return
+        job.checkpoint_dirty = True
+        if not background or job.status in _TERMINAL or job.cancel.is_set():
+            job.checkpoint_now.set()
+        if job.checkpoint_task is None or job.checkpoint_task.done():
+            async def flush() -> None:
+                loop = asyncio.get_running_loop()
+                while job.checkpoint_dirty and not job.terminal_saved:
+                    delay = job.next_progress_checkpoint - loop.time()
+                    if delay > 0 and not job.checkpoint_now.is_set():
+                        try:
+                            await asyncio.wait_for(job.checkpoint_now.wait(), delay)
+                        except asyncio.TimeoutError:
+                            pass
+                    # The first snapshot is immediate. Subsequent cells share a
+                    # fixed deadline, so even a continuous stream saves progress.
+                    job.checkpoint_now.clear()
+                    job.checkpoint_dirty = False
+                    job.next_progress_checkpoint = loop.time() + _PROGRESS_CHECKPOINT_INTERVAL_S
+                    state = {**job.to_dict(), "cancel_requested": job.cancel.is_set()}
+                    try:
+                        saved = await receipts.publish(job.id, self._owner, state)
+                    except PyMongoError as exc:
+                        log.error(f"Discovery job {job.id} could not save progress: {exc}")
+                        raise
+                    if saved and state["status"] in _TERMINAL and not state["avatars_settling"]:
+                        job.terminal_saved = True
+            job.checkpoint_task = asyncio.create_task(flush())
+            job.checkpoint_task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        # Searches can continue while intermediate snapshots are saved.
+        # Cancellation and terminal acknowledgements wait for the writer to drain.
+        if background:
+            return
+        try:
+            await asyncio.shield(job.checkpoint_task)
+        except PyMongoError as exc:
+            raise StorageUnavailableError("Discovery progress could not be saved. Retry the job request.") from exc
+
+    async def _run_keyed(self, job: DiscoveryJob, *args) -> None:
+        try:
+            await self._run(job, *args)
+        finally:
+            if not (self._shutting_down and not job.cancel.is_set() and job.status not in _TERMINAL):
+                # Also covers cancellation/failure before the engine set its final status.
+                if job.status not in _TERMINAL:
+                    job.status = FAILED
+                    job.message = "Discovery was interrupted before completion."
+                if job.finished_at_ts is None:
+                    job.finished_at_ts = time.time()
+                    job.finished_at = datetime.now(timezone.utc).isoformat()
+            # Drain the writer before the server closes its database connection.
+            await self._checkpoint(job)
+
+    async def recover_interrupted(self) -> None:
+        """Fence old executions; only redelivery of the same request starts the remaining work."""
+        async with self._recovery_lock:
+            if not self._recovery_done:
+                await self._recover_previous_owner()
+                self._recovery_done = True
+
+    async def _recover_previous_owner(self) -> None:
+        async for doc in receipts.recovery_candidates(self._owner):
+            state = doc["state"]
+            if state["status"] in _TERMINAL:
+                # The searches finished. Saved pictures survive, and missing pictures
+                # are eligible for the existing backfill after the old writer exits.
+                state["avatars_settling"] = False
+                await receipts.publish(doc["job_id"], doc["owner"], state)
+                continue
+            cancelled = state.get("cancel_requested", False)
+            if not cancelled and (doc.get("manifest") or doc["status"] == "starting"):
+                state.update(status=QUEUED, resume_required=True, avatars_settling=False,
+                             estimated_remaining_seconds=None,
+                             message="Server restarted. Retry the original request to resume this scan.")
+                for platform in state["platforms"]:
+                    platform.update(workers=0, worker_slots=[], current_keyword="", current_tab="",
+                                    current_step="", item_started_at_ts=None)
+                if doc["status"] == "starting":
+                    await receipts.pause_start(doc["job_id"], doc["owner"], state)
+                else:
+                    await receipts.pause_for_resume(doc["job_id"], doc["owner"], state)
+                continue
+            message = ("Scan stopped during restart after cancellation was requested." if cancelled else
+                       "Server restart interrupted this scan. Saved profiles and completed searches are retained.")
+            await self._close_interrupted(doc, message)
+
+    @staticmethod
+    async def _close_interrupted(doc: dict, message: str) -> None:
+        state = doc["state"]
+        now = datetime.now(timezone.utc)
+        # Keep elapsed_seconds from the last checkpoint. Downtime is not scan time.
+        state.update(status=CANCELLED if state.get("cancel_requested") else FAILED, message=message,
+                     finished_at=now.isoformat(), finished_at_ts=now.timestamp(),
+                     avatars_settling=False, estimated_remaining_seconds=None)
+        for platform in state["platforms"]:
+            if platform["status"] in {"pending", "running"}:
+                platform.update(status="partial", note=message, workers=0, worker_slots=[],
+                                current_keyword="", current_tab="", current_step="", item_started_at_ts=None)
+        await receipts.interrupt(doc["job_id"], doc["owner"], state)
+
+    async def stored_state(self, job_id: str) -> Optional[dict]:
+        # Older/unkeyed jobs have 12-character IDs and no receipt.
+        if len(job_id) != 32:
+            return None
+        try:
+            doc = await receipts.get(job_id)
+            if doc and doc["owner"] != self._owner and doc["status"] in (*receipts.ACTIVE, "pausing") and not self._recovery_done:
+                await self.recover_interrupted()
+                doc = await receipts.get(job_id)
+        except PyMongoError as exc:
+            raise StorageUnavailableError("Discovery job storage is unavailable.") from exc
+        return doc["state"] if doc else None
 
     def holds_session(self, platform_id: str, session_id: str) -> bool:
         return self._store.holds_session(platform_id, session_id)
@@ -1189,6 +1507,7 @@ class DiscoveryRunner:
         only_owed: bool = False,
         new_window_since: Optional[float] = None,
         notify_failures: bool = True,
+        durable_id: Optional[str] = None,
     ) -> tuple[DiscoveryJob, dict[str, str]]:
         # Deduped WITHIN each type, independently -- these are two
         # separately-curated lists (executive/person names vs brand/domain
@@ -1216,8 +1535,9 @@ class DiscoveryRunner:
         ready, skipped = await self.platform_readiness(platforms)
 
         job = DiscoveryJob(
-            id=uuid.uuid4().hex[:12], group_id=group_id, keyword_plan=plan,
+            id=durable_id or uuid.uuid4().hex[:12], group_id=group_id, keyword_plan=plan,
             tabs={pid: tabs_for(pid, facebook_tabs) for pid in ready},
+            durable=durable_id is not None,
             only_owed=only_owed,
             new_window_ts=new_window_since,
             notify_failures=notify_failures,
@@ -1233,14 +1553,28 @@ class DiscoveryRunner:
                 platform=pid, display_name=registry.display_name(pid),
                 status="skipped", note=why,
             )
-            # A SKIPPED PLATFORM IS EVERY KEYWORD MISSED ON IT. The
-            # loudest version of the silence this ledger exists to end:
-            # one platform with no usable session took the client's whole
-            # keyword list with it, and left a single chip saying
-            # "skipped" as the only evidence. Recorded per cell so the
-            # next run knows exactly what that cost.
+        if job.durable:
+            # Commit the prepared job before any coverage writes, alerts, or scans.
+            await self._freeze_scope(job, ready)
+            admitted = await receipts.publish(job.id, self._owner, job.to_dict(), self.acceptance(job, skipped),
+                                              manifest=self._manifest(job))
+            if not admitted:
+                raise ConflictError("This discovery job was interrupted before dispatch.")
+        await self._start_prepared(job, ready, skipped, facebook_tabs, max_results, max_seconds,
+                                   platform_limits_individual, platform_limits_domain, platform_tab_limits)
+        return job, skipped
+
+    async def _start_prepared(self, job: DiscoveryJob, ready: list[str], skipped: dict[str, str],
+                              facebook_tabs: Optional[list[str]], max_results: int, max_seconds: Optional[float],
+                              platform_limits_individual: Optional[dict], platform_limits_domain: Optional[dict],
+                              platform_tab_limits: Optional[dict]) -> None:
+        plan = job.keyword_plan
+        for pid, why in skipped.items():
+            # Skipping a full scan misses every planned cell. A gap-only
+            # retry can miss only outstanding cells and newly added keywords.
             await coverage_db.miss(
-                group_id, job.id, pid, tabs_for(pid, facebook_tabs), plan, why)
+                job.group_id, job.id, pid, tabs_for(pid, facebook_tabs), plan, why,
+                only_owed=job.only_owed)
 
         await self._store.put(job)
 
@@ -1252,21 +1586,42 @@ class DiscoveryRunner:
             job.message = "no platform has a usable session to sweep"
             # The worst failure of all -- nothing searched anywhere -- ends
             # here without ever reaching `_run`, so its alert is sent here.
+            if job.durable:
+                await self._checkpoint(job)
             self._alert_failures(job)
         else:
-            job.task = asyncio.create_task(
-                self._run(
-                    job, ready, max_results, max_seconds,
-                    platform_limits_individual or {}, platform_limits_domain or {},
-                    platform_tab_limits or {},
-                ))
-        return job, skipped
+            self._dispatch(job, ready, max_results, max_seconds, platform_limits_individual or {},
+                           platform_limits_domain or {}, platform_tab_limits or {})
+        if not plan and job.durable:
+            await self._checkpoint(job)
 
     async def get(self, job_id: str) -> Optional[DiscoveryJob]:
         return await self._store.get(job_id)
 
     async def cancel(self, job_id: str) -> bool:
-        return await self._store.cancel(job_id)
+        if len(job_id) == 32 and await self.get(job_id) is None:
+            try:
+                # Stop can be the first request while startup is still restoring jobs.
+                if not self._recovery_done:
+                    await self.stored_state(job_id)
+                if await receipts.cancel_paused(job_id):
+                    return True
+                # A retry may have claimed the paused job before our database write
+                # and still be loading it into memory. Wait for that admission only.
+                if self._starts:
+                    doc = await receipts.get(job_id)
+                    if doc:
+                        entry = self._starts.get((doc["group_id"], doc["request_id"]))
+                        if entry:
+                            await asyncio.shield(entry[1])
+            except PyMongoError as exc:
+                raise StorageUnavailableError("Discovery cancellation could not be saved.") from exc
+        cancelled = await self._store.cancel(job_id)
+        if cancelled:
+            job = await self._store.get(job_id)
+            if job is not None:
+                await self._checkpoint(job)
+        return cancelled
 
     # --------------------------------------------------------------- sweeping
 
@@ -1277,9 +1632,11 @@ class DiscoveryRunner:
         platform_tab_limits: dict[str, dict[str, dict[str, int]]],
     ) -> None:
         job.status = RUNNING
-        job.started_at = datetime.now(timezone.utc).isoformat()
-        job.started_at_ts = time.time()
+        if job.started_at_ts is None:
+            job.started_at = datetime.now(timezone.utc).isoformat()
+            job.started_at_ts = time.time()
         try:
+            await self._checkpoint(job, background=True)
             # Every ready platform swept CONCURRENTLY. Each is a fully
             # separate account and browser context on a fully
             # separate host (facebook.com, x.com, instagram.com, ...) --
@@ -1300,14 +1657,19 @@ class DiscoveryRunner:
             # return_exceptions here is a defensive backstop, not the
             # normal path -- something escaping it is logged rather than
             # silently dropped by gather.
-            results = await asyncio.gather(
-                *(self._sweep_platform(
-                    job, pid, max_results, max_seconds,
-                    platform_limits_individual, platform_limits_domain, platform_tab_limits,
-                  ) for pid in ready),
-                return_exceptions=True,
-            )
+            async def run_platform(pid: str) -> None:
+                await self._sweep_platform(job, pid, max_results, max_seconds,
+                                           platform_limits_individual, platform_limits_domain, platform_tab_limits)
+                if job.durable and job.platforms[pid].status in {"failed", "partial"}:
+                    # A finished platform may have deliberately abandoned work
+                    # because of a budget or session failure. Persist that end
+                    # state while other platforms continue, even if they crash.
+                    await self._checkpoint(job)
+
+            results = await asyncio.gather(*(run_platform(pid) for pid in ready), return_exceptions=True)
             for pid, result in zip(ready, results):
+                if isinstance(result, StorageUnavailableError):
+                    raise result
                 if isinstance(result, BaseException):
                     log.error(f"discovery job {job.id}: {pid} raised past its own handling -- {result}")
                     job.platforms[pid].status = "failed"
@@ -1322,6 +1684,8 @@ class DiscoveryRunner:
                 job.message = f"{job.found} profile(s) found, {job.new} new" + (
                     f" -- {'; '.join(notes)}" if notes else "")
         except asyncio.CancelledError:
+            if self._shutting_down and job.durable and not job.cancel.is_set():
+                raise
             # THE HARD-CANCEL BACKSTOP LANDING (see JobStore.cancel). The
             # cooperative path did not reach a checkpoint inside the grace
             # period, so this task was cancelled where it stood. Every
@@ -1343,42 +1707,55 @@ class DiscoveryRunner:
             job.message = f"{type(e).__name__}: {e}"
             log.error(f"discovery job {job.id} failed: {job.message}")
         finally:
-            # Reported finished BEFORE the avatars are settled: the sweep's
-            # own work is done, its profiles are saved and readable, and the
-            # pictures are an enhancement landing behind it. Waiting here
-            # first would make every job's reported duration include image
-            # downloads it deliberately kept off the critical path.
-            job.finished_at = datetime.now(timezone.utc).isoformat()
-            job.finished_at_ts = time.time()
-            # `_settle_avatars` CANCELS these rather than awaiting them when
-            # the job was stopped, so this stays fast on the cancel path.
-            job.avatars_settling = bool(job.avatar_tasks)
-            try:
-                await self._settle_avatars(job)
-            finally:
-                job.avatars_settling = False
-            # HOW THIS RUN WENT, INTO THE ROLLING RECORD. Written in one
-            # batch here rather than per sweep: it is bookkeeping, a sweep
-            # takes seconds to minutes, and nothing reading it cares about
-            # sub-job freshness. In `finally` so a job that failed or was
-            # cancelled still contributes -- a platform that starts failing
-            # is exactly the evidence the drift canary needs, and dropping
-            # it on the error path would blind the detector precisely when
-            # something is going wrong.
-            await telemetry_db.record_sweeps(job.group_id, job.id, job.history)
-            if not job.cancel.is_set():
-                # NOT ON A CANCELLED JOB. The sweep report is a summary of a
-                # completed sweep; generating one for a run the analyst just
-                # stopped reports a partial as though it were the finding,
-                # and it is the slowest thing in this block -- which is the
-                # last place to spend time when the whole point was to stop.
-                await self._maybe_report(job)
-                # WHAT BROKE, WHERE, AND HOW TO FIX IT -- mailed when this
-                # job had failures. Spawned: an SMTP server that hangs must
-                # not hold the job open. Never on a cancelled job (the
-                # analyst chose the stop) and never for the Scheduler's jobs,
-                # which it reports together once per run.
-                self._alert_failures(job)
+            if self._shutting_down and job.durable and job.status not in _TERMINAL:
+                for task in job.avatar_tasks:
+                    task.cancel()
+                if job.avatar_tasks:
+                    await asyncio.gather(*job.avatar_tasks, return_exceptions=True)
+            else:
+                await self._finish_job(job)
+
+    async def _finish_job(self, job: DiscoveryJob) -> None:
+        # Reported finished BEFORE the avatars are settled: the sweep's
+        # own work is done, its profiles are saved and readable, and the
+        # pictures are an enhancement landing behind it. Waiting here
+        # first would make every job's reported duration include image
+        # downloads it deliberately kept off the critical path.
+        job.finished_at = datetime.now(timezone.utc).isoformat()
+        job.finished_at_ts = time.time()
+        # `_settle_avatars` CANCELS these rather than awaiting them when
+        # the job was stopped, so this stays fast on the cancel path.
+        job.avatars_settling = bool(job.avatar_tasks)
+        try:
+            if job.avatars_settling:
+                await self._checkpoint(job, background=True)
+            await self._settle_avatars(job)
+        finally:
+            job.avatars_settling = False
+        # Make finished work recoverable before optional reporting can delay teardown.
+        await self._checkpoint(job)
+        # HOW THIS RUN WENT, INTO THE ROLLING RECORD. Written in one
+        # batch here rather than per sweep: it is bookkeeping, a sweep
+        # takes seconds to minutes, and nothing reading it cares about
+        # sub-job freshness. In `finally` so a job that failed or was
+        # cancelled still contributes -- a platform that starts failing
+        # is exactly the evidence the drift canary needs, and dropping
+        # it on the error path would blind the detector precisely when
+        # something is going wrong.
+        await telemetry_db.record_sweeps(job.group_id, job.id, job.history)
+        if not job.cancel.is_set():
+            # NOT ON A CANCELLED JOB. The sweep report is a summary of a
+            # completed sweep; generating one for a run the analyst just
+            # stopped reports a partial as though it were the finding,
+            # and it is the slowest thing in this block -- which is the
+            # last place to spend time when the whole point was to stop.
+            await self._maybe_report(job)
+            # WHAT BROKE, WHERE, AND HOW TO FIX IT -- mailed when this
+            # job had failures. Spawned: an SMTP server that hangs must
+            # not hold the job open. Never on a cancelled job (the
+            # analyst chose the stop) and never for the Scheduler's jobs,
+            # which it reports together once per run.
+            self._alert_failures(job)
 
     @staticmethod
     def _alert_failures(job: DiscoveryJob) -> None:
@@ -1466,7 +1843,7 @@ class DiscoveryRunner:
         """
         prog = job.platforms[platform_id]
         prog.status = "running"
-        prog.started_at_ts = time.time()
+        prog.started_at_ts = prog.started_at_ts or time.time()
         registry.get(platform_id)
         # Resolved in `start` from this client's own tab selection -- see
         # `tabs_for`. Falls back to the platform's full set for a job built
@@ -1496,13 +1873,8 @@ class DiscoveryRunner:
         # say what is owed, and the whole plan is swept instead.
         # A FULL run resets every planned cell to owed (`fresh`), so only
         # this run's own verdict can close it -- see coverage_db.plan.
-        planned = await coverage_db.plan(
-            job.group_id, job.id, platform_id, tabs, job.keyword_plan,
-            fresh=not job.only_owed)
-        items = await self._queue_for(
-            job, platform_id, tabs,
-            ledger_ok=bool(planned) or not job.keyword_plan)
-        prog.keywords_total = sum(len(it.tabs or tabs) for it in items)
+        items = await self._prepare_platform_queue(job, platform_id, tabs)
+        prog.keywords_total = prog.keywords_done + sum(len(it.tabs or tabs) for it in items)
 
         run = _PlatformSweepRun(
             platform_id=platform_id,
@@ -1514,15 +1886,35 @@ class DiscoveryRunner:
             platform_tab_limits=platform_tab_limits,
             prog=prog,
         )
+        if job.resuming:
+            for cell in job.settled_cells.values():
+                if cell["platform"] == platform_id:
+                    run.record_stop(cell["stopped"], cell["complete"], cell.get("error", ""))
+                    if cell.get("platform_stop"):
+                        run.hard_note = cell["platform_stop"]
+            if run.hard_note:
+                await self._abandon(job, run, run.hard_note)
+                prog.status = "partial"
+                prog.note = run.hard_note
+                prog.finished_at_ts = time.time()
+                return
         if not items:
             # Nothing owed. Only reachable in gap-closing mode, and the one
             # honest thing to report: this platform is fully covered, so
             # spending a session on it would be pure cost.
-            prog.status = "done"
-            prog.note = "already fully covered -- nothing owed"
+            prog.status = "partial" if run.incomplete else "done"
+            prog.note = run.note() if run.incomplete else "already fully covered -- nothing owed"
             prog.finished_at_ts = time.time()
             return
 
+        if job.resuming:
+            ready, skipped = await self.platform_readiness([platform_id])
+            if platform_id not in ready:
+                prog.note = skipped.get(platform_id, "platform unavailable on resume")
+                await self._abandon(job, run, prog.note)
+                prog.status = "partial" if prog.keywords_done else "failed"
+                prog.finished_at_ts = time.time()
+                return
         want = _sessions_wanted(platform_id, len(items))
         prog.workers = 0
         prog.worker_slots = []
@@ -1586,6 +1978,8 @@ class DiscoveryRunner:
                 prog.workers = 0
                 prog.worker_slots = []
                 for result in results:
+                    if isinstance(result, StorageUnavailableError):
+                        raise result
                     if isinstance(result, BaseException):
                         # A worker's SETUP failed (its own session was
                         # unusable), which is not this platform's failure
@@ -1596,7 +1990,12 @@ class DiscoveryRunner:
                         log.error(
                             f"discovery job {job.id}: {platform_id} worker failed -- "
                             f"{worker_error}")
+        except StorageUnavailableError:
+            prog.clear_workers()
+            raise
         except asyncio.CancelledError:
+            if self._shutting_down and job.durable and not job.cancel.is_set():
+                raise
             # THE HARD STOP (JobStore.cancel, a few seconds after Stop or the
             # scheduler's ceiling). CancelledError is not an Exception, so it
             # used to skip the branch below and `_abandon` never ran. The
@@ -1686,6 +2085,56 @@ class DiscoveryRunner:
             # analyst gets a complete platform anyway.
             prog.status = "done"
 
+    async def _freeze_scope(self, job: DiscoveryJob, ready: list[str]) -> None:
+        """Record the exact gaps selected by this click, including never-planned tabs."""
+        if not job.durable or not job.only_owed:
+            return
+        try:
+            covered = await coverage_db.covered_cells(job.group_id, ready)
+        except Exception as exc:
+            log.error(f"Coverage could not be read for {job.group_id}: {exc}; using the full plan")
+            covered = set()
+        job.resume_scope = {
+            pid: [{"kw_type": p.kw_type, "search": p.search, "tab": tab}
+                  for p in job.keyword_plan for tab in job.tabs[pid]
+                  if (pid, p.kw_type, p.search.strip().lower(), tab) not in covered]
+            for pid in ready
+        }
+
+    async def _prepare_platform_queue(self, job: DiscoveryJob, platform_id: str, tabs: list[str]) -> list[_KeywordItem]:
+        if job.resuming:
+            items = await self._queue_for(job, platform_id, tabs)
+            # A full run resets outstanding cells when it declares its plan. Never
+            # reset the coverage rows for completed tabs or for later clicks.
+            # Missing cells still need their canonical parent and search type.
+            by_tabs: dict[tuple[str, ...], list[_KeywordItem]] = {}
+            for item in items:
+                by_tabs.setdefault(item.tabs, []).append(item)
+            for selected, group in by_tabs.items():
+                await coverage_db.plan(job.group_id, job.id, platform_id, selected, group, fresh=False)
+            return items
+        planned = await coverage_db.plan(job.group_id, job.id, platform_id, tabs, job.keyword_plan,
+                                         fresh=not job.only_owed)
+        return await self._queue_for(job, platform_id, tabs, ledger_ok=bool(planned) or not job.keyword_plan)
+
+    async def _settle_cell(self, job: DiscoveryJob, kw_type: str, record: CompletedSweep,
+                           *, platform_stop: str = "") -> None:
+        """Commit a finished search after its results have been saved."""
+        if not job.durable:
+            return
+        state = record.to_dict()
+        if platform_stop:
+            state["platform_stop"] = platform_stop
+        try:
+            saved = await receipts.record_cell(job.id, self._owner, record.platform, kw_type,
+                                               record.keyword, record.tab, state)
+        except PyMongoError as exc:
+            raise StorageUnavailableError("Discovery search completion could not be saved.") from exc
+        if not saved:
+            raise StorageUnavailableError("This discovery worker no longer owns the scan.")
+        key = (record.platform, kw_type, record.keyword.strip().lower(), record.tab)
+        job.settled_cells.setdefault(key, {**state, "kw_type": kw_type, "search": record.keyword})
+
     async def _queue_for(
         self, job: DiscoveryJob, platform_id: str, tabs: list[str],
         ledger_ok: bool = True,
@@ -1706,6 +2155,20 @@ class DiscoveryRunner:
             _KeywordItem(p.search, p.kw_type, p.parent, targets=p.targets)
             for p in job.keyword_plan
         ]
+        if job.resuming or job.resume_scope is not None:
+            allowed = None if job.resume_scope is None else {
+                (c["kw_type"], c["search"].strip().lower(), c["tab"])
+                for c in job.resume_scope.get(platform_id, [])
+            }
+            remaining = []
+            for item in full:
+                keyword = item.keyword.strip().lower()
+                item.tabs = tuple(t for t in tabs
+                                  if (allowed is None or (item.kw_type, keyword, t) in allowed)
+                                  and (platform_id, item.kw_type, keyword, t) not in job.settled_cells)
+                if item.tabs:
+                    remaining.append(item)
+            return remaining
         if not job.only_owed:
             return full
         if not ledger_ok:
@@ -1766,7 +2229,8 @@ class DiscoveryRunner:
             by_tabs.setdefault(tuple(item.tabs or run.tabs), []).append(item)
         for item_tabs, items in by_tabs.items():
             await coverage_db.miss(
-                job.group_id, job.id, run.platform_id, item_tabs, items, reason)
+                job.group_id, job.id, run.platform_id, item_tabs, items, reason,
+                only_owed=job.only_owed)
         log.warning(
             f"[{run.platform_id}] {len(pending)} keyword(s) never attempted -- "
             f"recorded as owed: {reason}")
@@ -2004,7 +2468,8 @@ class DiscoveryRunner:
                                 [_KeywordItem(keyword, kw_type, parent)],
                                 "platform stopped before this tab was reached"
                                 if run.hard_stop else
-                                "cancelled before this tab was reached")
+                                "cancelled before this tab was reached",
+                                only_owed=job.only_owed)
                             resolved.add(tab)
                             return ""
                         prog.note_worker(
@@ -2137,21 +2602,23 @@ class DiscoveryRunner:
                             log.error(f"[{platform_id}] {keyword!r}/{tab}: {type(e).__name__}: {e}")
                             prog.keywords_done += 1
                             _tally(stats, tab, "units", 1)
-                            job.history.append(CompletedSweep(
+                            streamed = stats.get("by_tab", {}).get(tab, {})
+                            record = CompletedSweep(
                                 platform=platform_id,
                                 display_name=prog.display_name,
                                 keyword=keyword,
                                 tab=tab,
                                 duration_seconds=dur,
-                                hits_found=0,
-                                hits_new=0,
+                                hits_found=streamed.get("found", 0),
+                                hits_new=streamed.get("new", 0),
                                 timestamp=datetime.now(timezone.utc).strftime("%H:%M:%S"),
                                 complete=False,
                                 stopped="error",
                                 outcome=resilience.BROKEN,
                                 error=f"{type(e).__name__}: {e}",
                                 where=diagnostics.where(e),
-                            ))
+                            )
+                            job.history.append(record)
                             if session is not None and hasattr(session, "sync_cookies"):
                                 await session.sync_cookies()
                             # A STOP IS NOT A BAD ACCOUNT. Tearing a browser down under an
@@ -2197,6 +2664,8 @@ class DiscoveryRunner:
                                 job.group_id, job.id, platform_id, tab,
                                 kw_type, keyword, resilience.BROKEN,
                                 stop=f"{type(e).__name__}: {e}")
+                            await self._settle_cell(job, kw_type, record)
+                            await self._checkpoint(job, background=True)
                             resolved.add(tab)
                             return ""
 
@@ -2306,7 +2775,7 @@ class DiscoveryRunner:
                             str(getattr(sweep, "error", "") or ""))
                         prog.keywords_done += 1
                         _tally(stats, tab, "units", 1)
-                        job.history.append(CompletedSweep(
+                        record = CompletedSweep(
                             platform=platform_id,
                             display_name=prog.display_name,
                             keyword=keyword,
@@ -2324,7 +2793,8 @@ class DiscoveryRunner:
                             resolve_seconds=float(getattr(sweep, "resolve_seconds", 0.0) or 0.0),
                             error=str(getattr(sweep, "error", "") or ""),
                             where=str(getattr(sweep, "where", "") or ""),
-                        ))
+                        )
+                        job.history.append(record)
                         if session is not None and hasattr(session, "sync_cookies"):
                             await session.sync_cookies()
                         # THE CELL'S OWN VERDICT, WRITTEN WHERE IT IS
@@ -2348,6 +2818,7 @@ class DiscoveryRunner:
                             job.group_id, job.id, platform_id, tab, kw_type,
                             keyword, ledger_outcome, stop=sweep_stopped,
                             found=saved_count, new=new_count)
+                        await self._checkpoint(job, background=True)
                         resolved.add(tab)
 
                         stop_reason = ""
@@ -2443,6 +2914,16 @@ class DiscoveryRunner:
                                 stats.setdefault("retry_stops", []).append(
                                     (tab, sweep_stopped, sweep_complete, str(getattr(sweep, "error", "") or ""))
                                 )
+                        # A failed attempt already scheduled for another try
+                        # is still outstanding. A sibling tab that finished
+                        # successfully gets its own independent completion.
+                        retryable = (tab in stats.get("retry_tabs", ())
+                                     and item.attempts < _MAX_KEYWORD_ATTEMPTS)
+                        if tab in resolved and not retryable:
+                            hard_stop = (sweep_stopped == "flood-wait"
+                                         or (vendor and sweep_stopped in resilience.PROVIDER_FATAL_STOPS))
+                            await self._settle_cell(job, kw_type, record, platform_stop=(
+                                run.hard_note or stop_reason) if hard_stop else "")
                         return stop_reason
 
                     async def _breathe() -> None:
@@ -2565,6 +3046,8 @@ class DiscoveryRunner:
                                 return_exceptions=True,
                             )
                             for t, r in zip(item_tabs, reasons):
+                                if isinstance(r, StorageUnavailableError):
+                                    raise r
                                 if isinstance(r, BaseException):
                                     if isinstance(r, Exception):
                                         # Not a cancellation: that is the
@@ -2599,6 +3082,8 @@ class DiscoveryRunner:
                                         item.keyword, item.kw_type, item.parent,
                                         item.targets, tab,
                                         stats, fatal_kind, resolved)
+                                except StorageUnavailableError:
+                                    raise
                                 except Exception as e:
                                     crashed[tab] = f"{type(e).__name__}: {e}"
                                     crashed_where[tab] = diagnostics.where(e)
@@ -2697,14 +3182,14 @@ class DiscoveryRunner:
                             ))
                             await coverage_db.miss(
                                 job.group_id, job.id, platform_id, [t], [item],
-                                f"sweep crashed: {crashed[t]}")
+                                f"sweep crashed: {crashed[t]}", only_owed=job.only_owed)
                             resolved.add(t)
                         if unresolved := [t for t in item_tabs if t not in resolved]:
                             await coverage_db.miss(
                                 job.group_id, job.id, platform_id, unresolved,
                                 [item],
                                 "sweep ended before this tab ran"
-                                + (f" ({reason})" if reason else ""))
+                                + (f" ({reason})" if reason else ""), only_owed=job.only_owed)
 
                         if fatal_kind[0] == "hard":
                             run.hard_stop = True
@@ -2808,7 +3293,8 @@ class DiscoveryRunner:
                 await coverage_db.miss(
                     job.group_id, job.id, run.platform_id,
                     owed, [item],
-                    f"failed on every available session after {item.attempts} attempt(s)")
+                    f"failed on every available session after {item.attempts} attempt(s)",
+                    only_owed=job.only_owed)
             log.warning(
                 f"[{run.platform_id}] {item.keyword!r} took down {item.attempts} "
                 f"session(s) -- not re-queued again, whatever this attempt "

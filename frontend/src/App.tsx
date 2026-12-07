@@ -23,8 +23,10 @@ import {
 // analyst clicks a tab its code is already here.
 const loadLiveResults = () => import("./pages/LiveResultsView");
 const loadAdmin = () => import("./pages/AdminPanel");
+const loadQuick = () => import("./pages/QuickView");
 const LiveResultsView = lazy(() => loadLiveResults().then((m) => ({ default: m.LiveResultsView })));
 const AdminPanel = lazy(() => loadAdmin().then((m) => ({ default: m.AdminPanel })));
+const QuickView = lazy(() => loadQuick().then((m) => ({ default: m.QuickView })));
 
 export default function App() {
   const [page, setPageNow] = useState<ViewPage>("home");
@@ -38,6 +40,7 @@ export default function App() {
     const t = window.setTimeout(() => {
       void loadLiveResults();
       void loadAdmin();
+      void loadQuick();
     }, 300);
     return () => window.clearTimeout(t);
   }, []);
@@ -263,6 +266,15 @@ export default function App() {
             setError("");
             setResumeAnalysisJobId(jobId);
           }}
+        />
+      )}
+
+      {page === "quick" && (
+        <QuickView
+          platforms={platforms}
+          platformsLoaded={platformStateLoaded}
+          platformsError={platformStateError}
+          onPlatformStateChanged={refreshPlatformState}
         />
       )}
 

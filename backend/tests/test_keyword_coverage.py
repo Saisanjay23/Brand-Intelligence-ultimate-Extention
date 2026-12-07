@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -94,12 +95,14 @@ class FakeLedger:
         self.calls.append(f"record:{platform}/{tab}/{search}")
         self.state[self._key(platform, tab, kw_type, search)] = (outcome, stop)
 
-    async def miss(self, group_id, job_id, platform, tabs, plans, reason):
+    async def miss(self, group_id, job_id, platform, tabs, plans, reason, *, only_owed=False):
         self.calls.append(f"miss:{platform}")
         for p in plans:
             for tab in tabs:
-                self.state[self._key(platform, tab, p.kw_type, p.search)] = (
-                    R.coverage_db.MISSED, reason)
+                key = self._key(platform, tab, p.kw_type, p.search)
+                if only_owed and self.state.get(key, ("", ""))[0] not in self.OWED:
+                    continue
+                self.state[key] = (R.coverage_db.MISSED, reason)
         return 0
 
     async def owed(self, group_id, platforms=None):
@@ -474,15 +477,39 @@ class TestAGapClosingRunSweepsOnlyWhatIsOwed:
 # ------------------------------------------------ a platform never tried
 
 
-class TestASkippedPlatformTakesEveryKeywordWithIt:
+class TestASkippedPlatform:
     @pytest.mark.asyncio
-    async def test_it_records_every_keyword_it_could_not_sweep(self, monkeypatch):
-        """The loudest version of the silence. One platform with no usable
-        session took a client's whole keyword list with it and left a
-        single "skipped" chip as the only evidence -- on a queue of ten
-        clients, ten times over, with nothing afterwards able to say which
-        searches never happened."""
+    async def test_gap_write_checks_the_current_verdict_and_preserves_history(self, monkeypatch):
+        write = AsyncMock(return_value=1)
+        monkeypatch.setattr(R.coverage_db, "_write", write)
+        plan = _job(["$brand"], "instagram", ["people"]).keyword_plan
+        await R.coverage_db.miss("client1", "j2", "instagram", ["people"], plan,
+                                 "$unavailable", only_owed=True)
+
+        [operation], _ = write.await_args.args
+        assert operation._upsert
+        assert operation._filter == {"_id": "client1|instagram|people|individual|$brand"}
+        [stage] = operation._doc
+        condition, covered, pending = stage["$replaceWith"]["$cond"]
+        assert condition == {"$in": ["$outcome", [resilience.SATISFIED, resilience.TRUNCATED]]}
+        assert covered == "$$ROOT"
+        defaults, previous, missed = pending["$mergeObjects"]
+        assert defaults["$literal"]["attempts"] == 0
+        assert previous == "$$ROOT"
+        assert missed["$literal"]["search"] == "$brand"
+        assert missed["$literal"]["stop"] == "$unavailable"
+        assert missed["$literal"]["outcome"] == R.coverage_db.MISSED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("only_owed", [True, False])
+    async def test_it_marks_only_the_cells_the_run_owes(self, monkeypatch, only_owed):
         ledger = FakeLedger()
+        completed = {
+            ("facebook", "people", "individual", "kw0"): (resilience.SATISFIED, "exhausted"),
+            ("facebook", "pages", "individual", "kw0"): (resilience.TRUNCATED, "cap:results"),
+        }
+        ledger.state.update(completed)
+        ledger.state[("facebook", "groups", "individual", "kw0")] = (resilience.BROKEN, "error")
         for name in ("plan", "record", "miss", "owed"):
             monkeypatch.setattr(R.coverage_db, name, getattr(ledger, name))
 
@@ -501,13 +528,21 @@ class TestASkippedPlatformTakesEveryKeywordWithIt:
             group_id="client1",
             individual_keywords=["kw0", "kw1"],
             domain_keywords=[],
+            only_owed=only_owed,
+            notify_failures=False,
         )
 
         assert skipped == {"facebook": "no usable session -- add cookies under /sessions"}
-        owed = ledger.owed_now()
-        assert ("facebook", "people", "kw0") in owed
-        assert ("facebook", "people", "kw1") in owed
-        assert "no usable session" in ledger.reason_for("facebook", "people", "kw0")
+        expected = {("facebook", tab, term) for tab in ("people", "pages", "groups")
+                    for term in ("kw0", "kw1")}
+        if only_owed:
+            for key, verdict in completed.items():
+                assert ledger.state[key] == verdict
+                platform, tab, _, term = key
+                expected.remove((platform, tab, term))
+        assert ledger.owed_now() == expected
+        for platform, tab, term in expected:
+            assert "no usable session" in ledger.reason_for(platform, tab, term)
         assert job.platforms["facebook"].status == "skipped"
 
 

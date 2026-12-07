@@ -30,6 +30,8 @@ const proxy = Object.fromEntries(
   [
     "/discovery", "/analysis", "/sessions", "/health", "/media",
     "/clients", "/jobs", "/reports", "/alerts", "/scheduler",
+    // Quick Discovery & Analysis (backend/api/quick.py).
+    "/quick",
     "/docs", "/redoc", "/openapi.json",
   ].map((path) => [path, { target: BACKEND, changeOrigin: true }]),
 );

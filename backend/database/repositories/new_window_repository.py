@@ -22,6 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from backend.database import storage_scope
 from backend.database.connection import db
 from backend.shared.logging import get_logger
 
@@ -39,7 +40,7 @@ async def advance(group_id: str, since: datetime) -> None:
     """A run for `group_id` that started at `since` has found a new profile."""
     if not group_id:
         return
-    await db()[COLLECTION].update_one(
+    await db()[storage_scope.name(COLLECTION)].update_one(
         {"_id": group_id},
         {"$max": {"since": _utc(since)}, "$set": {"updated_at": datetime.now(timezone.utc)}},
         upsert=True,
@@ -58,7 +59,7 @@ async def _from_history(group_id: str) -> Optional[datetime]:
     newest first_seen until a gap longer than _SAME_RUN_GAP. (Sweep telemetry
     was tried first and is not fit for this: its per-sweep `new` counts miss
     streamed saves, so runs that found hundreds of profiles record 0.)"""
-    cursor = db()[PROFILES].find(
+    cursor = db()[storage_scope.name(PROFILES)].find(
         {"client_id": group_id, "first_seen": {"$type": "date"}},
         {"first_seen": 1, "_id": 0},
     ).sort("first_seen", -1)
@@ -77,7 +78,7 @@ async def since(group_id: str) -> Optional[datetime]:
     if not group_id:
         return None
     try:
-        doc = await db()[COLLECTION].find_one({"_id": group_id}, {"since": 1})
+        doc = await db()[storage_scope.name(COLLECTION)].find_one({"_id": group_id}, {"since": 1})
         if doc and isinstance(doc.get("since"), datetime):
             return _utc(doc["since"])
         backfilled = await _from_history(group_id)

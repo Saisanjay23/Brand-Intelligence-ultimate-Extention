@@ -10,13 +10,16 @@ import {
   SearchIcon,
   SunIcon,
   MoonIcon,
+  ZapIcon,
 } from "./AppIcons";
 
 // "analysis" was a standalone top-nav page; removed -- the same
 // paste-URLs-and-scrape tool is reachable from Live Results' own
 // Discovery/Analysis toggle (see LiveResultsView.tsx), so it was a
 // redundant second entry point to the same feature.
-export type ViewPage = "home" | "results" | "admin";
+// "quick" is Quick Discovery & Analysis -- the tool with no client, kept for
+// one day (pages/QuickView.tsx).
+export type ViewPage = "home" | "results" | "quick" | "admin";
 
 interface Props {
   page: ViewPage;
@@ -109,6 +112,15 @@ export function Header({
           <LiveResultsNavIcon size={16} />
           <span>Live Results</span>
           {liveResultsCount > 0 && <span className="top-nav-badge">{liveResultsCount}</span>}
+        </button>
+
+        <button
+          onClick={() => onPage("quick")}
+          className={`top-nav-btn ${page === "quick" ? "active" : ""}`}
+          title="Quick Discovery & Analysis -- no client needed, kept for 24 hours"
+        >
+          <ZapIcon size={16} />
+          <span>Quick</span>
         </button>
 
         <button

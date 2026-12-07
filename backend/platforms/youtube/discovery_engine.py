@@ -217,7 +217,8 @@ class YouTubeAPI:
                                     endpoint)
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
+            with e:
+                body = e.read().decode("utf-8", "replace")
             body_lower = body.lower()
             final_url = str(getattr(e, "url", "") or "")
             if e.code in (403, 429) and any(m in body_lower for m in _PER_MINUTE_MARKERS):

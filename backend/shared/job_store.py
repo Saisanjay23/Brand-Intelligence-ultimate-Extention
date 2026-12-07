@@ -56,7 +56,7 @@ class JobStore(Generic[J]):
         # or pressure eviction) -- never on an explicit external delete,
         # there is none. Analysis uses this to drop that job's screenshots
         # (keyed "job_id:item_id", so JobStore itself has no way to find
-        # them); discovery has nothing extra to clean up and leaves it unset.
+        # them).
         self._on_evict = on_evict
         self._jobs: dict[str, J] = {}
         self._lock = asyncio.Lock()

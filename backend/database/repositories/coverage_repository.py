@@ -60,6 +60,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from pymongo import UpdateOne
 
+from backend.database import storage_scope
 from backend.database.connection import db
 from backend.shared import resilience
 from backend.shared.logging import get_logger
@@ -229,7 +230,7 @@ async def record(
 
 async def miss(
     group_id: str, job_id: str, platform: str, tabs: Iterable[str],
-    plans: Iterable[Any], reason: str,
+    plans: Iterable[Any], reason: str, *, only_owed: bool = False,
 ) -> int:
     """Mark cells this job gave up on WITHOUT attempting, and say why.
 
@@ -239,35 +240,37 @@ async def miss(
     ends here, naming the exact cells it abandoned instead of leaving a
     count and a shrug.
 
-    NEVER OVERWRITES A COVERED CELL'S HISTORY. `covered_at` is left alone,
-    so a keyword swept cleanly last night and unreachable this morning
-    reports as owed-again-since with its last good sweep still on record,
-    rather than looking like it was never searched at all.
+    A full scan can reopen a cell while keeping its last successful sweep.
+    A gap-only retry preserves a completed cell's entire record, including
+    one completed by another worker just before this write.
     """
     tabs = list(tabs)
     reason = " ".join(str(reason or "").split())[:200]
     ops: list[UpdateOne] = []
     now = _now()
+    defaults = {
+        "attempts": 0, "found": 0, "new": 0,
+        "covered_at": None, "first_planned_at": now,
+    }
     for p in plans:
         for tab in tabs:
             cell = _cell_doc(group_id, platform, tab, p)
-            ops.append(UpdateOne(
-                {"_id": cell_id(group_id, platform, tab, cell["kw_type"], cell["search"])},
-                {
-                    "$set": {
-                        **cell,
-                        "outcome": MISSED,
-                        "stop": reason,
-                        "attempted_at": now,
-                        "last_job_id": job_id,
-                    },
-                    "$setOnInsert": {
-                        "attempts": 0, "found": 0, "new": 0,
-                        "covered_at": None, "first_planned_at": now,
-                    },
-                },
-                upsert=True,
-            ))
+            key = {"_id": cell_id(group_id, platform, tab, cell["kw_type"], cell["search"])}
+            missed = {
+                **cell, "outcome": MISSED, "stop": reason,
+                "attempted_at": now, "last_job_id": job_id,
+            }
+            if only_owed:
+                # Check the current outcome in the atomic upsert. Literal documents
+                # preserve keywords and reasons that start with a dollar sign.
+                update = [{"$replaceWith": {"$cond": [
+                    {"$in": ["$outcome", list(_COVERING_OUTCOMES)]},
+                    "$$ROOT",
+                    {"$mergeObjects": [{"$literal": defaults}, "$$ROOT", {"$literal": missed}]},
+                ]}}]
+            else:
+                update = {"$set": missed, "$setOnInsert": defaults}
+            ops.append(UpdateOne(key, update, upsert=True))
     return await _write(ops, f"miss {platform}")
 
 
@@ -290,7 +293,7 @@ async def owed(
             return []
         query["platform"] = {"$in": wanted}
     try:
-        cursor = db()[COVERAGE].find(query).sort([("platform", 1), ("search", 1), ("tab", 1)])
+        cursor = db()[storage_scope.name(COVERAGE)].find(query).sort([("platform", 1), ("search", 1), ("tab", 1)])
         return [_public(doc) async for doc in cursor]
     except Exception as e:
         # A read failing must not be reported as "nothing is owed" -- that
@@ -298,6 +301,18 @@ async def owed(
         # make impossible. Callers get the exception.
         log.error(f"coverage read failed for {group_id}: {type(e).__name__}: {e}")
         raise
+
+
+async def covered_cells(group_id: str, platforms: list[str]) -> set[tuple[str, str, str, str]]:
+    """Read the existing satisfied cells once when freezing a gap-only job's scope."""
+    if not platforms:
+        return set()
+    cursor = db()[storage_scope.name(COVERAGE)].find(
+        {"group_id": group_id, "platform": {"$in": platforms}, "outcome": {"$in": _COVERING_OUTCOMES}},
+        {"_id": 0, "platform": 1, "kw_type": 1, "search": 1, "tab": 1},
+    )
+    return {(row["platform"], row["kw_type"], row["search"].strip().lower(), row["tab"])
+            async for row in cursor}
 
 
 async def unplanned(
@@ -322,7 +337,7 @@ async def unplanned(
         return []
     have: set[tuple[str, str, str]] = set()
     try:
-        cursor = db()[COVERAGE].find(
+        cursor = db()[storage_scope.name(COVERAGE)].find(
             {"group_id": group_id, "platform": {"$in": wanted}},
             {"platform": 1, "kw_type": 1, "search": 1},
         )
@@ -407,7 +422,7 @@ async def summary(group_id: str) -> dict:
     for history; it is NOT the answer to "what does this client still
     owe" -- for that, filter `owed()` through `in_scope()`."""
     try:
-        cursor = db()[COVERAGE].aggregate([
+        cursor = db()[storage_scope.name(COVERAGE)].aggregate([
             {"$match": {"group_id": group_id}},
             {"$group": {"_id": {"platform": "$platform", "outcome": "$outcome"},
                         "n": {"$sum": 1}}},
@@ -435,7 +450,7 @@ async def summary(group_id: str) -> dict:
 async def delete_for_client(group_id: str) -> int:
     """Drop a client's ledger, for when the client itself is deleted."""
     try:
-        res = await db()[COVERAGE].delete_many({"group_id": group_id})
+        res = await db()[storage_scope.name(COVERAGE)].delete_many({"group_id": group_id})
         return int(res.deleted_count or 0)
     except Exception as e:
         log.error(f"coverage delete failed for {group_id}: {type(e).__name__}: {e}")
@@ -478,7 +493,7 @@ async def _write(ops: list[UpdateOne], what: str) -> int:
         return 0
     written = 0
     try:
-        coll = db()[COVERAGE]
+        coll = db()[storage_scope.name(COVERAGE)]
         for i in range(0, len(ops), _CHUNK):
             res = await coll.bulk_write(ops[i:i + _CHUNK], ordered=False)
             written += int((res.upserted_count or 0) + (res.modified_count or 0))
@@ -500,7 +515,7 @@ async def ensure_indexes() -> None:
     `owed()`, which is the query a gaps report and a gap-closing sweep both
     run.
     """
-    coll = db()[COVERAGE]
+    coll = db()[storage_scope.name(COVERAGE)]
     for keys, name in (
         ([("group_id", 1), ("outcome", 1), ("platform", 1)], "coverage_owed"),
         ([("group_id", 1), ("platform", 1), ("search", 1)], "coverage_lookup"),

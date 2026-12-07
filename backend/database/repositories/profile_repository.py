@@ -26,6 +26,7 @@ from backend.config.settings import settings
 from backend.shared.errors import NotFoundError, ValidationError
 from backend.shared.logging import get_logger
 from backend.shared.models.scoring import MEDIUM_MATCH_THRESHOLD
+from backend.database import storage_scope
 from backend.database.connection import db
 
 log = get_logger("repositories.profile_repository")
@@ -577,7 +578,7 @@ async def save(
             "profile_repository.save() accepts discovery writes only"
         )
 
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     eid = (entity_id or "").strip()
 
     match: dict[str, Any] = {"client_id": client_id, "platform": platform}
@@ -816,7 +817,7 @@ async def set_has_logo(
     keys.append({"url": url})
     keys.append({"urls": url})
     filt = {"client_id": client_id, "platform": platform, "$or": keys}
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     incoming = (logo_verdict.LogoEvidence(bool(value), strength, source)
                 if strength else logo_verdict.evidence(bool(value), source))
     doc = await coll.find_one(
@@ -854,7 +855,7 @@ async def keep_avatar_for_image_url(image_url: str, sha: str) -> int:
     """
     if not image_url or not sha:
         return 0
-    res = await db()[PROFILES].update_many(
+    res = await db()[storage_scope.name(PROFILES)].update_many(
         {
             "profile_image_url": image_url,
             "$or": [{"avatar_sha": {"$exists": False}},
@@ -867,9 +868,10 @@ async def keep_avatar_for_image_url(image_url: str, sha: str) -> int:
 
 async def set_avatar_sha(
     client_id: str, platform: str, sha: str, *, url: str, entity_id: str = "",
+    fingerprint: Optional[dict] = None, embedding: Optional[list] = None,
 ) -> bool:
-    """Attach a cached picture's digest to one profile. True when a row was
-    matched and changed.
+    """Attach a cached picture's digest and any complete fingerprint to one profile.
+    Returns whether a row matched.
 
     Matched by the SAME identity rules `save` uses (platform id first, URL
     as the fallback, `urls` for a profile seen at more than one address),
@@ -877,10 +879,8 @@ async def set_avatar_sha(
     same document that sweep wrote -- a profile whose canonical `url` was
     rewritten between the two would otherwise quietly miss.
 
-    Deliberately a narrow single-field write rather than a `save()` call:
-    it must not touch `last_seen`, must not re-run the status/phase logic,
-    and must never be able to blank a field just because this caller did not
-    have it. Caching a picture is not a rediscovery of the profile.
+    These fields describe the same image and can be committed together.
+    Missing hashes or an unavailable embedding leave existing fields alone.
     """
     if not sha or not url:
         return False
@@ -890,9 +890,14 @@ async def set_avatar_sha(
         keys.append({"entity_id": eid})
     keys.append({"url": url})
     keys.append({"urls": url})
-    res = await db()[PROFILES].update_one(
+    fields: dict[str, Any] = {"avatar_sha": sha}
+    if fingerprint and fingerprint.get("phash") and fingerprint.get("dhash"):
+        fields.update(avatar_phash=fingerprint["phash"], avatar_dhash=fingerprint["dhash"])
+        if embedding:
+            fields["avatar_embedding"] = embedding
+    res = await db()[storage_scope.name(PROFILES)].update_one(
         {"client_id": client_id, "platform": platform, "$or": keys},
-        {"$set": {"avatar_sha": sha}},
+        {"$set": fields},
     )
     return res.matched_count > 0
 
@@ -922,7 +927,7 @@ async def note_avatar_gone(
     # A pipeline update so the read of the old URL and the write of the new
     # count are one atomic step -- inside one $set stage, `$avatar_gone_url`
     # is still the value from before this update.
-    res = await db()[PROFILES].update_one(
+    res = await db()[storage_scope.name(PROFILES)].update_one(
         {"client_id": client_id, "platform": platform, "$or": keys},
         [{"$set": {
             "avatar_gone_strikes": {"$cond": [
@@ -962,7 +967,7 @@ async def set_logo_match(
         keys.append({"entity_id": eid})
     keys.append({"url": url})
     keys.append({"urls": url})
-    res = await db()[PROFILES].update_one(
+    res = await db()[storage_scope.name(PROFILES)].update_one(
         {"client_id": client_id, "platform": platform, "$or": keys},
         {"$set": safe},
     )
@@ -985,7 +990,7 @@ async def set_avatar_fingerprint(
         keys.append({"entity_id": eid})
     keys.append({"url": url})
     keys.append({"urls": url})
-    res = await db()[PROFILES].update_one(
+    res = await db()[storage_scope.name(PROFILES)].update_one(
         {"client_id": client_id, "platform": platform, "$or": keys},
         {"$set": {"avatar_phash": phash, "avatar_dhash": dhash,
                   **({"avatar_embedding": embedding} if embedding else {})}},
@@ -1006,7 +1011,7 @@ async def existing_avatar_urls(client_id: str, platform: str, urls: list[str]) -
     A picture only counts as done once the path that judges it has run."""
     if not urls or not client_id or not platform:
         return {}
-    cur = db()[PROFILES].find(
+    cur = db()[storage_scope.name(PROFILES)].find(
         {
             "client_id": client_id,
             "platform": platform,
@@ -1062,7 +1067,7 @@ async def get_by_ids(client_id: str, ids: list[str]) -> list[dict]:
             continue
     if not oids:
         return []
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     return [_stamp_utc_for_api(d) async for d in coll.find({"client_id": client_id, "_id": {"$in": oids}})]
 
 
@@ -1319,7 +1324,7 @@ async def find(
         new_cutoff=new_cut,
     )
 
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     if phase == PHASE_DISCOVERY and status == "rejected":
         # Rejected is the one status view that reads newest-decision-first
         # on purpose, an analyst reviewing what they've dismissed wants
@@ -1511,7 +1516,7 @@ _ACTIONABLE_FIELD_VERDICT = "MISSED"
 
 
 async def get_by_id(doc_id: str) -> Optional[dict]:
-    doc = await db()[PROFILES].find_one({"_id": _oid(doc_id)})
+    doc = await db()[storage_scope.name(PROFILES)].find_one({"_id": _oid(doc_id)})
     if doc is None:
         return None
     doc["id"] = str(doc.pop("_id"))
@@ -1599,7 +1604,7 @@ async def patch(doc_id: str, fields: dict) -> dict:
 
     oid = _oid(doc_id)
     if SCORING_FIELDS & safe.keys():
-        doc = await db()[PROFILES].find_one({"_id": oid})
+        doc = await db()[storage_scope.name(PROFILES)].find_one({"_id": oid})
         if doc is None:
             raise NotFoundError(f"profile {doc_id!r} not found")
         merged = {**doc, **safe}
@@ -1647,7 +1652,7 @@ async def patch(doc_id: str, fields: dict) -> dict:
         # profile, the "changed since rejection" label must not outlive it
         write["$unset"] = {"changes": "", "changed_at": ""}
 
-    res = await db()[PROFILES].update_one({"_id": oid}, write)
+    res = await db()[storage_scope.name(PROFILES)].update_one({"_id": oid}, write)
     if res.matched_count == 0:
         raise NotFoundError(f"profile {doc_id!r} not found")
     updated = await get_by_id(doc_id)
@@ -1657,7 +1662,7 @@ async def patch(doc_id: str, fields: dict) -> dict:
 async def stats(client_id: str, platform: Optional[str] = None) -> dict:
     import asyncio
 
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     base: dict[str, Any] = {"client_id": client_id}
     if platform:
         base["platform"] = platform
@@ -1700,7 +1705,7 @@ async def stats(client_id: str, platform: Optional[str] = None) -> dict:
 
 
 async def delete_for_client(client_id: str) -> int:
-    res = await db()[PROFILES].delete_many({"client_id": client_id})
+    res = await db()[storage_scope.name(PROFILES)].delete_many({"client_id": client_id})
     return res.deleted_count
 
 
@@ -1729,7 +1734,7 @@ async def delete_matching(
     with it.
     """
     q = _build_query(client_id, platform=platform, phase=phase, status=status, published=published)
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     urls: list[str] = []
     screenshot_keys: list[str] = []
     async for doc in coll.find(q, {"url": 1, "screenshot": 1}):
@@ -1755,7 +1760,7 @@ async def ensure_indexes() -> None:
     documents. Degraded-but-running beats dead, and the non-unique indexes
     that carry the query load still get built either way.
     """
-    coll = db()[PROFILES]
+    coll = db()[storage_scope.name(PROFILES)]
     unique_specs = (
         ([("client_id", 1), ("platform", 1), ("url", 1)], "uniq_client_platform_url", None),
         ([("client_id", 1), ("platform", 1), ("entity_id", 1)], "uniq_client_platform_entity",

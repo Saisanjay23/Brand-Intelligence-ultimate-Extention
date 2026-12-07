@@ -19,6 +19,9 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -69,11 +72,12 @@ class ImageFetchError(Exception):
     that one, when the CDN gave one, is `upstream`."""
 
     def __init__(self, detail: str, status: int = 502,
-                 upstream: Optional[int] = None) -> None:
+                 upstream: Optional[int] = None, retry_after_s: Optional[float] = None) -> None:
         super().__init__(detail)
         self.detail = detail
         self.status = status
         self.upstream = upstream
+        self.retry_after_s = retry_after_s
 
     @property
     def gone(self) -> bool:
@@ -88,6 +92,53 @@ class ImageFetchError(Exception):
         """
         return (self.upstream is not None and 400 <= self.upstream < 500
                 and self.upstream not in (408, 429))
+
+
+_DEFAULT_RETRY_AFTER_S = 60.0
+_host_deadlines: dict[str, float] = {}
+_host_lock = Lock()
+
+
+def _retry_after_seconds(value: str) -> float:
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        # Saturate excessively large headers at a finite, decades-long wait.
+        return min(float(value), float(2**31))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0.0, date.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return _DEFAULT_RETRY_AFTER_S
+
+
+def defer_image_host(host: str, retry_after: str = "") -> float:
+    """Record a server-requested pause without holding up unrelated image work."""
+    seconds = _retry_after_seconds(retry_after)
+    host = host.lower()
+    with _host_lock:
+        now = time.monotonic()
+        expired = [name for name, end in _host_deadlines.items() if end <= now]
+        for name in expired:
+            del _host_deadlines[name]
+        deadline = max(_host_deadlines.get(host, now), now + seconds)
+        _host_deadlines[host] = deadline
+    return deadline - now
+
+
+def check_image_host(host: str) -> None:
+    """Raise immediately if this exact image host is still cooling down."""
+    host = host.lower()
+    with _host_lock:
+        deadline = _host_deadlines.get(host)
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            del _host_deadlines[host]
+            return
+    raise ImageFetchError("image host requested a pause", 429, retry_after_s=remaining)
 
 
 @dataclass(frozen=True)
@@ -196,7 +247,7 @@ def allowed(raw: str) -> bool:
 
 @dataclass(frozen=True)
 class _Hop:
-    """One HTTP response reduced to the four things the redirect loop below
+    """One HTTP response reduced to the fields the redirect loop below
     cares about, so the loop reads the same whether the request went out
     through curl_cffi or through aiohttp."""
 
@@ -204,6 +255,7 @@ class _Hop:
     location: str
     content_type: str
     body: bytes
+    retry_after: str = ""
 
 
 async def _hop_fast(url: str) -> _Hop:
@@ -243,6 +295,7 @@ async def _hop_fast(url: str) -> _Hop:
         location=resp.header("location"),
         content_type=resp.content_type,
         body=resp.body if resp.status == 200 else b"",
+        retry_after=resp.header("retry-after"),
     )
 
 
@@ -257,7 +310,7 @@ async def _hop_aiohttp(url: str) -> _Hop:
                 return _Hop(resp.status, resp.headers.get("Location") or "", "", b"")
             ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if resp.status != 200:
-                return _Hop(resp.status, "", ctype, b"")
+                return _Hop(resp.status, "", ctype, b"", resp.headers.get("Retry-After") or "")
             if not ctype.startswith("image/"):
                 raise ImageFetchError("upstream did not return an image")
 
@@ -313,9 +366,10 @@ async def fetch_image(raw: str) -> FetchedImage:
             # The detail deliberately does not echo the URL back.
             raise ImageFetchError("url host is not an allowlisted image CDN", 400)
 
-        host = urlparse(cur_url).hostname
+        host = urlparse(cur_url).hostname or ""
         hop: Optional[_Hop] = None
         if fast_http.available():
+            check_image_host(host)
             try:
                 hop = await _hop_fast(cur_url)
             except ImageFetchError:
@@ -325,7 +379,16 @@ async def fetch_image(raw: str) -> FetchedImage:
                     f"avatar fetch for {host} fell back to aiohttp "
                     f"({type(e).__name__}: {e})")
         if hop is None:
+            # Another in-flight request may have received a pause while this
+            # request was waiting for the first transport.
+            check_image_host(host)
             hop = await _hop_aiohttp(cur_url)
+
+        if hop.status == 429 or (hop.status == 503 and hop.retry_after):
+            delay = defer_image_host(host, hop.retry_after)
+            log.warning(f"avatar host {host} requested a pause (HTTP {hop.status}, {delay:.0f}s)")
+            raise ImageFetchError("image host requested a pause", hop.status,
+                                  upstream=hop.status, retry_after_s=delay)
 
         if hop.status in _REDIRECT_STATUSES:
             if not hop.location:

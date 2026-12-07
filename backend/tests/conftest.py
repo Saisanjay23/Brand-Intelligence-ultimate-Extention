@@ -54,15 +54,16 @@ def _isolate_audit_log(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_pushback_governors():
+def _fresh_pushback_governors(monkeypatch):
     """Every test starts with healthy pacing governors.
 
     They are process-wide, so a test that feeds a platform a 429 left it
     "unhealthy" for every test that ran after it -- the Instagram stealth
     test failed or passed depending on file order.
     """
-    from backend.shared import pushback
+    from backend.shared import imagefetch, pushback
 
+    monkeypatch.setattr(imagefetch, "_host_deadlines", {})
     pushback.reset_all()
     yield
     pushback.reset_all()

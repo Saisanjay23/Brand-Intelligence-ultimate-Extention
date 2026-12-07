@@ -25,6 +25,7 @@ from backend.shared import diagnostics
 from backend.shared.avatars import (YOUTUBE_GENERATED_PREFIX,
                                     hd_picture_url,
                                     is_generated_avatar)
+from backend.shared.imagefetch import ImageFetchError, check_image_host, defer_image_host
 from backend.shared.models.row import Row
 from backend.shared.text import name_score, normalized_host, parse_normalized_url
 from backend.platforms.youtube.discovery_engine import (RE_DEFAULT_PIC,
@@ -40,6 +41,29 @@ _SORRY_PAGE = "google.com/sorry"
 class _AvatarThrottled(Exception):
     """The avatar host answered with a throttle (429 or Google's sorry
     page) instead of the image."""
+
+    @classmethod
+    def from_response(cls, url: str, retry_after: str = "") -> "_AvatarThrottled":
+        # This runs in the HTTP worker, even if the awaiting scan is cancelled.
+        host = urlparse(url).hostname or ""
+        delay = defer_image_host(host, retry_after)
+        return cls(f"avatar host {host} requested a pause ({delay:.0f}s)")
+
+
+class _AvatarRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _SORRY_PAGE in newurl:
+            fp.close()
+            raise _AvatarThrottled.from_response(req.full_url, headers.get("Retry-After") or "")
+        try:
+            check_image_host(urlparse(newurl).hostname or "")
+        except ImageFetchError:
+            fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_avatar_urlopen = urllib.request.build_opener(_AvatarRedirectHandler()).open
 
 
 def normalize_url(url: str) -> str:
@@ -420,16 +444,21 @@ class Scraper:
         platform's API client already does its I/O rather than pulling in an
         async HTTP client for one call."""
         req = urllib.request.Request(uri, headers={"User-Agent": "Mozilla/5.0"})
+        check_image_host(urlparse(uri).hostname or "")
         try:
-            with urllib.request.urlopen(req, timeout=cls._AVATAR_TIMEOUT) as resp:
+            with _avatar_urlopen(req, timeout=cls._AVATAR_TIMEOUT) as resp:
                 # Redirected onto Google's "unusual traffic" page: whatever
                 # comes back is that page, not the avatar.
                 if _SORRY_PAGE in str(getattr(resp, "geturl", lambda: "")() or ""):
-                    raise _AvatarThrottled("avatar fetch redirected to Google's sorry page")
+                    raise _AvatarThrottled.from_response(uri)
                 return resp.read(cls._AVATAR_MAX_BYTES)
         except urllib.error.HTTPError as e:
-            if e.code == 429 or _SORRY_PAGE in str(getattr(e, "url", "") or ""):
-                raise _AvatarThrottled("avatar fetch answered too many requests") from e
+            retry_after = (e.headers or {}).get("Retry-After") or ""
+            destination = e.geturl() or uri
+            if e.code == 429 or (e.code == 503 and retry_after) or _SORRY_PAGE in destination:
+                host_url = uri if _SORRY_PAGE in destination else destination
+                e.close()
+                raise _AvatarThrottled.from_response(host_url, retry_after) from e
             raise
 
     async def _confirm_avatar(self, row: Row) -> None:
@@ -467,15 +496,22 @@ class Scraper:
         if getattr(self, "_avatar_throttled", False):
             self._avatar_unchecked(row)
             return
+        host = urlparse(uri).hostname or ""
         try:
+            check_image_host(host)
             data = await asyncio.to_thread(self._read_avatar, uri)
-        except _AvatarThrottled as e:
-            governor_for("youtube").record(Signal(THROTTLED, str(e)))
-            self._avatar_throttled = True
-            from backend.shared.logging import get_logger as _gl
-            _gl("platforms.youtube.analysis").warning(
-                f"{e} -- skipping the remaining avatar checks in this batch")
+        except ImageFetchError:
             self._avatar_unchecked(row)
+            return
+        except _AvatarThrottled as e:
+            self._avatar_throttled = True
+            governor_for("youtube").record(Signal(THROTTLED, str(e)))
+            from backend.shared.logging import get_logger as _gl
+            _gl("platforms.youtube.analysis").warning(f"{e} -- skipping the remaining avatar checks in this batch")
+            self._avatar_unchecked(row)
+            return
+        except urllib.error.HTTPError as e:
+            e.close()
             return
         except Exception:
             return
@@ -580,10 +616,9 @@ class Scraper:
         id_refs = list(dict.fromkeys(
             [ref for _, _, _, kind, ref in resolved if kind == "id" and ref]
             + [sid for sid in seed_ids if sid.startswith("UC")]))
-        # A fresh batch gets a fresh chance at the avatar host.
-        self._avatar_throttled = False
         rows: list[Row] = rows_out if rows_out is not None else []
         by_id: dict[str, dict] = {}
+        self._avatar_throttled = False
         batch_failed = False
         if id_refs:
             try:

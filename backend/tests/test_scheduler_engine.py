@@ -31,7 +31,6 @@ from backend.services import scheduler_service
 from backend.services.scheduler_service import OWED_UNKNOWN, SchedulerEngine
 
 UTC = timezone.utc
-pytestmark = pytest.mark.asyncio
 
 
 # ------------------------------------------------------------------ fakes
@@ -309,6 +308,7 @@ def by_id(entries):
 
 # ------------------------------------------------- the gap between clients
 
+@pytest.mark.asyncio
 class TestInterClientGap:
     """`_CLIENT_GAP_S` spaces out real activity on the POOLED ACCOUNTS.
     Every client in a queue is swept through the same logins, so
@@ -400,6 +400,7 @@ class TestTheGapIsASettingAndNeverMissing:
         monkeypatch.setattr(scheduler_service, "_CLIENT_GAP_S", 10.0)
         assert 7.0 <= scheduler_service._client_gap_s() <= 16.0
 
+    @pytest.mark.asyncio
     async def test_the_last_client_of_the_pass_rests_before_the_lap(self, rig):
         """THE HOLE. One client, still owing: its sweep used to be followed by
         the re-search of its owed keywords with no pause whatever."""
@@ -411,6 +412,7 @@ class TestTheGapIsASettingAndNeverMissing:
         assert len(rig.runner.calls) == 2                    # the sweep, then the lap
         assert len(rig.slept) == 1                           # ...with a rest between them
 
+    @pytest.mark.asyncio
     async def test_every_seam_gets_a_rest_and_every_one_is_varied(self, monkeypatch, rig):
         monkeypatch.setattr(scheduler_service, "_CLIENT_GAP_S", 100.0)
         rig.store.state["queue"] = ["c1", "c2"]
@@ -423,6 +425,7 @@ class TestTheGapIsASettingAndNeverMissing:
         assert all(70.0 <= s <= 160.0 for s in rig.slept)
         assert 100.0 not in rig.slept                        # the lap's gap used to be exactly this
 
+    @pytest.mark.asyncio
     async def test_no_lap_means_no_extra_rest(self, rig):
         rig.store.state["queue"] = ["c1", "c2"]
         rig.clients.docs = {c: client(c) for c in ("c1", "c2")}
@@ -431,6 +434,7 @@ class TestTheGapIsASettingAndNeverMissing:
         await rig.drive()
         assert len(rig.slept) == 1                           # only c1 -> c2
 
+    @pytest.mark.asyncio
     async def test_a_last_client_that_searched_nothing_adds_no_rest_before_the_lap(self, rig):
         """It touched no account, and the client before it already rested."""
         rig.store.state["queue"] = ["c1", "c2"]
@@ -447,6 +451,7 @@ class TestTheGapIsASettingAndNeverMissing:
         assert len(rig.slept) == 2
         assert [g for g, _ in rig.runner.calls].count("c2") == 2
 
+    @pytest.mark.asyncio
     async def test_a_stop_ends_a_rest_at_once(self, monkeypatch):
         monkeypatch.setattr(scheduler_service, "_CLIENT_GAP_S", 3600.0)
         engine = SchedulerEngine()
@@ -456,6 +461,7 @@ class TestTheGapIsASettingAndNeverMissing:
 
 # -------------------------------------------------------- one at a time
 
+@pytest.mark.asyncio
 class TestSequencing:
     async def test_clients_are_swept_in_queue_order(self, rig):
         rig.store.state["queue"] = ["c3", "c1", "c2"]
@@ -547,6 +553,7 @@ class TestSequencing:
 
 # --------------------------------------------- a skip must look like a skip
 
+@pytest.mark.asyncio
 class TestSkipsAreNotSuccesses:
     async def test_no_keywords_is_a_skip_with_a_reason(self, rig):
         """Starting an empty sweep settles as `done, 0 found`, which in a
@@ -596,6 +603,7 @@ class TestSkipsAreNotSuccesses:
 
 # ------------------------------------------------------------ the ledger
 
+@pytest.mark.asyncio
 class TestCoverage:
     async def test_owed_is_read_after_the_sweep_settles(self, rig):
         rig.store.state["queue"] = ["c1"]
@@ -651,6 +659,7 @@ class TestCoverage:
 
 # ------------------------------------------- every ending names itself
 
+@pytest.mark.asyncio
 class TestEndingsAreNamed:
     async def test_an_empty_queue_is_recorded_not_ignored(self, rig):
         """Otherwise an analyst finds out in a week that the nightly sweep
@@ -714,6 +723,7 @@ class TestEndingsAreNamed:
 
 # ----------------------------------------------------------------- stop
 
+@pytest.mark.asyncio
 class TestStop:
     async def test_stop_cancels_the_sweep_in_flight(self, rig):
         rig.store.state["queue"] = ["c1", "c2", "c3"]
@@ -747,6 +757,7 @@ class TestStop:
 
 # -------------------------------------------------------------- the tick
 
+@pytest.mark.asyncio
 class TestTick:
     async def test_a_due_schedule_fires(self, rig):
         rig.store.state["queue"] = ["c1"]
@@ -795,16 +806,21 @@ class TestTick:
         assert rig.store.state["last_fired_at"] is not None
         await rig.drive()
 
-    async def test_a_late_fire_inside_the_window_runs_as_catch_up(self, rig):
+    async def test_a_late_fire_inside_the_window_runs_as_catch_up(self, rig, monkeypatch):
+        due = datetime(2026, 1, 15, 2, 0, tzinfo=UTC)
+        now = due + timedelta(hours=2)
+        monkeypatch.setattr(scheduler_service, "_now", lambda: now)
         rig.store.state["queue"] = ["c1"]
         rig.clients.docs = {"c1": client("c1")}
         rig.store.state["schedule"] = {"enabled": True, "mode": "daily",
-                                       "at": "02:00", "on_date": "",
+                                       "at": due.strftime("%H:%M"), "on_date": "",
                                        "weekdays": [], "tz": "UTC"}
-        rig.store.state["next_run_at"] = datetime.now(UTC) - timedelta(hours=2)
+        rig.store.state["next_run_at"] = due
         await rig.engine._tick()
         await rig.drive()
-        assert rig.store.runs["run1"]["trigger"] == "catch_up"
+        run, = rig.store.runs.values()
+        assert run["trigger"] == "catch_up"
+        assert run["due_at"] == due
         assert rig.runner.calls
 
     async def test_a_fire_later_than_the_window_is_recorded_as_missed(self, rig):
@@ -929,6 +945,7 @@ class FakeDB:
         return self._c[name]
 
 
+@pytest.mark.asyncio
 class TestReconcileInterrupted:
     """A run the process died inside has to be made HONEST on the way back
     up. It cannot be resumed -- the discovery jobs it was driving lived in
@@ -1012,6 +1029,7 @@ class TestReconcileInterrupted:
 
 # ----------------------------------------------------- what gets swept
 
+@pytest.mark.asyncio
 class TestWhatIsSwept:
     async def test_the_client_is_read_when_its_turn_comes_not_when_queued(self, rig):
         """A queue set at five in the afternoon is reached at two in the
@@ -1056,13 +1074,19 @@ class TestWhatIsSwept:
 
 class TestTimezoneDetection:
     @pytest.mark.asyncio
-    async def test_detect_timezone_returns_valid_tz(self):
+    async def test_detect_timezone_returns_valid_tz(self, monkeypatch):
+        from unittest.mock import AsyncMock
         from backend.api.scheduler import detect_timezone
-        from zoneinfo import ZoneInfo
+        from backend.shared import fast_http
 
+        response = fast_http.FastResponse(status=200, headers={}, body=b'{"timezone":"Europe/Paris"}',
+                                          url="https://ipinfo.io/json")
+        fetch = AsyncMock(return_value=response)
+        monkeypatch.setattr(fast_http, "fetch", fetch)
         res = await detect_timezone()
-        assert "timezone" in res
-        assert ZoneInfo(res["timezone"]) is not None
+        assert res["timezone"] == "Europe/Paris"
+        assert res["source"] == "vpn_ip_egress"
+        fetch.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_detect_timezone_falls_back_gracefully_when_network_fails(self, monkeypatch):
@@ -1082,6 +1106,7 @@ class TestTimezoneDetection:
 
 # ------------------------------------- the gap-closing lap keeps the first pass
 
+@pytest.mark.asyncio
 class TestTheGapLapAddsToTheFirstPass:
     async def test_counts_are_added_not_replaced(self, rig):
         """The lap re-searches only the owed cells; its job's counts used to
@@ -1119,6 +1144,7 @@ class TestTheGapLapAddsToTheFirstPass:
         assert "session expired" in e["message"]
 
 
+@pytest.mark.asyncio
 class TestDueDuringARun:
     async def test_it_is_recorded_not_silently_dropped(self, rig):
         rig.store.state["schedule"] = {"enabled": True, "mode": "daily",
@@ -1136,6 +1162,7 @@ class TestDueDuringARun:
         assert rig.store.state["next_run_at"] > datetime.now(UTC)
 
 
+@pytest.mark.asyncio
 class TestTheRunIsReportedOnce:
     async def test_one_alert_per_run_with_every_client(self, rig, monkeypatch):
         from backend.services import failure_alerts

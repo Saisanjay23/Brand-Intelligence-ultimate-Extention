@@ -35,7 +35,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { rowAlignedPageSize } from "../utils/gridPaging";
 import toast from "react-hot-toast";
 import { analysisApi } from "../api/analysisApi";
-import { discoveryApi } from "../api/discoveryApi";
+import { useDiscoveryApi } from "../api/apiScope";
 import type { DiscoveredProfile } from "../api/discoveryApi";
 import { useRefreshOnFocus } from "../hooks/useRefreshOnFocus";
 import { findClient } from "../services/clientDirectory";
@@ -715,6 +715,9 @@ function ProfileTable({
 }
 
 export function DiscoveryProfileGrid({ groupId, platform, refreshKey, liveKey = 0, onAnalyseStarted }: Props) {
+  // The client API on every client page; the /quick mount inside a Quick
+  // search (see api/apiScope.ts). Same calls, same behaviour either way.
+  const discoveryApi = useDiscoveryApi();
   const [tab, setTab] = useState<Tab>("new");
   const [validatedAge, setValidatedAge] = useState<ValidatedAge>("new");
   // Show only profiles whose picture matched one of the client's reference

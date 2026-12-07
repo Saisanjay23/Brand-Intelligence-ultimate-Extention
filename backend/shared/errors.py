@@ -40,3 +40,7 @@ class UpstreamPlatformError(DomainError):
     quota, flood-wait, layout drift. Distinct from a bug in this codebase."""
 
     status_code = 502
+
+
+class StorageUnavailableError(DomainError):
+    status_code = 503

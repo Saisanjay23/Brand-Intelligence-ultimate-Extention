@@ -215,16 +215,24 @@ _EMBED_TESTS = os.environ.get("BI_TEST_EMBEDDING") == "1"
 class TestEmbeddingTier:
     """What the hash tier provably cannot do, and the line it must not cross."""
 
+    @pytest.fixture(autouse=True)
+    def enable_embedding_tier(self, monkeypatch):
+        from backend.config.settings import settings
+        monkeypatch.setattr(settings, "logo_embeddings_enabled", True)
+
     def _ref(self, data, logo_id="ref1"):
         from backend.shared.imageembedding import embed
         r = ref_record(data, logo_id=logo_id)
         r["embedding"] = embed(data)
+        assert r["embedding"] is not None
         return r
 
     def _cand(self, data):
         from backend.shared.imageembedding import embed
         sha, fp = candidate(data)
-        return sha, fp, embed(data)
+        vec = embed(data)
+        assert vec is not None
+        return sha, fp, vec
 
     def test_the_model_is_actually_loadable(self):
         from backend.shared.imageembedding import available

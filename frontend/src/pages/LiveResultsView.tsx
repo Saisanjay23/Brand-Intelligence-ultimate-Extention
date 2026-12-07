@@ -187,7 +187,8 @@ function PlatformInFlightItem({
   );
 }
 
-function DiscoveryBannerBox({
+// Exported for Quick search (pages/QuickView.tsx), which shows the same banner.
+export function DiscoveryBannerBox({
   job,
   lost,
   running,

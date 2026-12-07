@@ -24,10 +24,9 @@ Discovery and analysis are INDEPENDENT. Analysis reads nothing discovery
 produced and takes no client/group id; discovery never visits or scores a
 profile. Either can be driven on its own.
 
-SINGLE WORKER, BY DESIGN. Job state -- and, for analysis, the results and
-screenshots themselves -- live in this process's memory. A second worker
-would serve a poll for a job it has never heard of. Scale by running more
-instances behind separate job namespaces, not more workers over one.
+One worker owns the live scans and session pool. Keyed discovery jobs keep
+their identity and last poll state in MongoDB. On startup this worker closes
+executions left unfinished by its predecessor.
 
 ERRORS are always `{"detail": "<reason>"}` with a real HTTP status. 202 on
 job creation, 404 for a job that has aged out, 422 for a malformed body.
@@ -93,6 +92,9 @@ from backend.api.media import close as media_close
 from backend.api.media import router as media_router
 from backend.api.scheduler import router as scheduler_router
 from backend.api.sessions import router as sessions_router
+from backend.api.quick import QuickScopeMiddleware
+from backend.api.quick import mirror_router as quick_mirror_router
+from backend.api.quick import router as quick_router
 from backend.config.settings import settings
 from backend.database.connection import close as mongo_close
 from backend.database.connection import ping as mongo_ping
@@ -102,11 +104,15 @@ from backend.database.repositories import incident_repository as incidents_db
 from backend.database.repositories import logo_repository as logos_db
 from backend.database.repositories import evidence_repository as evidence_db
 from backend.database.repositories import coverage_repository as coverage_db
+from backend.database.repositories import discovery_job_repository as discovery_jobs_db
+from backend.discovery.runner import discovery_runner
 from backend.database.repositories import profile_repository as profiles_db
 from backend.database.repositories import schedule_repository as schedule_db
 from backend.database.repositories import session_repository as sessions_db
 from backend.database.repositories import telemetry_repository as telemetry_db
 from backend.services import avatar_backfill
+from backend.services import quick_cleanup
+from backend.database.repositories import quick_repository as quick_db
 from backend.services.scheduler_service import scheduler_engine
 from backend.sessions import manager as sessions_engine
 from backend.shared.errors import DomainError
@@ -183,6 +189,8 @@ async def lifespan(app: FastAPI):
     evidence_db.stop_retention_monitor()
     stop_log_retention_monitor()
     avatar_backfill.stop_retry_monitor()
+    quick_cleanup.stop_monitor()
+    await discovery_runner.shutdown()
     await media_close()
     await mongo_close()
 
@@ -216,6 +224,8 @@ async def _bring_up_storage() -> None:
                 await sessions_db.ensure_indexes()
                 await profiles_db.ensure_indexes()
                 await coverage_db.ensure_indexes()
+                await discovery_jobs_db.ensure_indexes()
+                await discovery_runner.recover_interrupted()
                 await telemetry_db.ensure_indexes()
                 await avatars_db.ensure_indexes()
                 await logos_db.ensure_indexes()
@@ -228,6 +238,12 @@ async def _bring_up_storage() -> None:
                 # remember to run.
                 await analysis_results_db.ensure_indexes()
                 await schedule_db.ensure_indexes()
+                # Quick Discovery & Analysis: the same indexes on its own
+                # collections, plus the sweeper that deletes each quick
+                # search (and everything in it) after 24 hours. See
+                # backend/api/quick.py.
+                await quick_db.ensure_indexes()
+                quick_cleanup.start_monitor()
                 # Instagram's daily account ceilings count in Mongo from
                 # here on, so a restart cannot hand a tired account a
                 # fresh day (shared/account_budget.py).
@@ -360,6 +376,13 @@ app.include_router(alerts_router)
 # Serves remote avatars from this origin -- see backend/api/media.py for why
 # Instagram's CDN cannot be embedded directly.
 app.include_router(media_router)
+# Quick Discovery & Analysis -- the whole tool with no client, kept for one
+# day in its own collections. Every /quick request runs in the quick storage
+# scope (QuickScopeMiddleware below), so the mirrored discovery/analysis
+# routes read and write quick_* collections, never a client's.
+app.include_router(quick_router)
+app.include_router(quick_mirror_router)
+app.add_middleware(QuickScopeMiddleware)
 
 
 # ------------------------------------------------------------------- the UI

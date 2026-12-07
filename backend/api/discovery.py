@@ -36,9 +36,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Path, Query, status
+from fastapi import APIRouter, Header, Path, Query, status
 from pydantic import BaseModel, Field
 
 from backend.analysis.runner import analysis_runner
@@ -238,6 +238,7 @@ class DiscoveryJobState(BaseModel):
     status: JobStatus
     keywords: list[str]
     message: str = ""
+    resume_required: bool = Field(False, description="Retry the original keyed request to continue remaining searches.")
     total: int = Field(..., description="Sweep units planned (keywords x tabs, summed over platforms).")
     completed: int
     found: int
@@ -572,8 +573,18 @@ async def platforms() -> PlatformStateList:
 
 @router.post("/jobs", response_model=StartDiscoveryAccepted,
              status_code=status.HTTP_202_ACCEPTED,
+             responses={409: {"description": "This client used the key with different scan settings."},
+                        503: {"description": "Retry with the same key and settings. If the scan was saved, "
+                                             "the retry uses its original job ID and search plan."}},
              summary="Start a keyword sweep")
-async def start_discovery(body: StartDiscovery) -> StartDiscoveryAccepted:
+async def start_discovery(
+    body: StartDiscovery,
+    request_id: Annotated[Optional[str], Header(
+        alias="Idempotency-Key", min_length=1, max_length=128, pattern=r"^[!-~]+$",
+        description="Reuse the key to recover the same job, including after a server restart. "
+                    "Use a new key for each deliberate scan.",
+    )] = None,
+) -> StartDiscoveryAccepted:
     """Sweeps every selected platform for every keyword and writes what it
     finds to storage. Returns immediately -- poll `poll_url`.
 
@@ -588,7 +599,7 @@ async def start_discovery(body: StartDiscovery) -> StartDiscoveryAccepted:
             "individual_keywords or domain_keywords must contain at least one non-empty term"
         )
 
-    job, skipped = await discovery_runner.start(
+    options = dict(
         group_id=body.group_id.strip(),
         individual_keywords=individual,
         domain_keywords=domain,
@@ -601,12 +612,10 @@ async def start_discovery(body: StartDiscovery) -> StartDiscoveryAccepted:
         facebook_tabs=body.facebook_tabs,
         only_owed=body.only_owed,
     )
-    return StartDiscoveryAccepted(
-        job_id=job.id, status=JobStatus(job.status),
-        poll_url=f"/discovery/jobs/{job.id}",
-        platforms_queued=[p for p, s in job.platforms.items() if s.status != "skipped"],
-        skipped=[SkippedInput(value=k, reason=v) for k, v in skipped.items()],
-    )
+    if request_id is not None:
+        return StartDiscoveryAccepted(**await discovery_runner.start_once(request_id, **options))
+    job, skipped = await discovery_runner.start(**options)
+    return StartDiscoveryAccepted(**discovery_runner.acceptance(job, skipped))
 
 
 @router.get("/coverage/{group_id}", response_model=CoverageReport,
@@ -713,9 +722,9 @@ async def get_job(
 ) -> DiscoveryJobState:
     """Stop polling once `status` is `done`, `cancelled` or `failed`.
 
-    Job state is held in memory and ages out; the PROFILES it wrote are in
-    storage and outlive it, so a 404 here does not mean the results are
-    gone -- read them from `GET /discovery/profiles`.
+    Keyed jobs retain their search plan and completed searches across restarts.
+    When resume_required is true, re-send the original POST with its original key.
+    Profiles are available from `GET /discovery/profiles`.
 
     With `wait` and `rev` this is a long poll: results become visible about
     a tenth of a second after they are saved rather than on the next
@@ -723,14 +732,16 @@ async def get_job(
     backend/shared/live_poll.py."""
     job = await discovery_runner.get(job_id)
     if job is None:
-        raise NotFoundError(
-            f"no discovery job {job_id!r} -- job state is in-memory and ages out; "
-            "any profiles it found are still available from GET /discovery/profiles"
-        )
+        saved = await discovery_runner.stored_state(job_id)
+        if saved is not None:
+            return DiscoveryJobState(**saved, rev=live_poll.revision(saved))
+        raise NotFoundError(f"No discovery job {job_id!r}. Saved profiles are available from GET /discovery/profiles.")
     current = await live_poll.wait_for_change(
         lambda: _sweep_fingerprint(job), rev=rev, wait_s=wait,
         is_final=lambda: job.status in _TERMINAL_STATUSES and not job.avatars_settling,
     )
+    if job.durable and job.status in _TERMINAL_STATUSES and not job.avatars_settling:
+        await discovery_runner._checkpoint(job)
     d = job.to_dict()
     return DiscoveryJobState(**{
         **d, "rev": current,

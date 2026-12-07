@@ -399,7 +399,7 @@ def _wire_runner(monkeypatch, http: FakeHttp) -> dict:
     async def _record(group_id, job_id, platform_id, tab, kw_type, keyword, outcome, **kw):
         touched["recorded"].append((keyword, outcome, kw.get("stop")))
 
-    async def _miss(group_id, job_id, platform_id, tabs, items, reason):
+    async def _miss(group_id, job_id, platform_id, tabs, items, reason, *, only_owed=False):
         touched["missed"].extend((it.keyword, reason) for it in items)
 
     monkeypatch.setattr(V, "_http_get", http)
