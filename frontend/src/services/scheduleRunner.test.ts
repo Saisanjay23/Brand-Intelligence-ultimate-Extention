@@ -277,10 +277,30 @@ describe("when the backend cannot be reached", () => {
     const snap = store.getSnapshot();
     // The server owns the schedule now: if it is unreachable, nothing is
     // going to fire, and the page has to say that.
-    expect(snap.error).toContain("Failed to fetch");
+    // In plain words, not the browser's bare "Failed to fetch".
+    expect(snap.error).not.toContain("Failed to fetch");
+    expect(snap.error).toContain("python run.py");
     // The rows stay -- stale data plus a warning beats a blank page --
     // but they are no longer claimed to be current.
     expect(snap.entries).toHaveLength(1);
+  });
+
+  it("passes a real server error through as it is", async () => {
+    getState.mockRejectedValue(new Error("database is not reachable"));
+    await store.refresh();
+    await settle();
+    expect(store.getSnapshot().error).toBe("database is not reachable");
+  });
+
+  it("treats every browser's network failure the same way", () => {
+    for (const e of [
+      new TypeError("Failed to fetch"),
+      new TypeError("NetworkError when attempting to fetch resource."),
+      new TypeError("Load failed"),
+      new Error(""),
+    ]) {
+      expect(store.unreachableReason(e)).toContain("python run.py");
+    }
   });
 
   it("clears the error once the backend answers again", async () => {

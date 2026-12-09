@@ -329,10 +329,28 @@ async function readOnce(): Promise<void> {
     // current. `loaded` stays as it was: a queue read successfully ten
     // seconds ago is still worth showing, as long as the banner says it
     // may be stale.
-    commit({ ...state, error: (e as Error).message || "the backend is unreachable" });
+    commit({ ...state, error: unreachableReason(e) });
   } finally {
     schedulePoll(state.running ? POLL_RUNNING_MS : POLL_IDLE_MS);
   }
+}
+
+// The banner's reason, in words an analyst can act on. When the server is
+// not answering at all, the browser's own text is "Failed to fetch"
+// (Chrome), "NetworkError when attempting to fetch resource." (Firefox) or
+// "Load failed" (Safari) -- true, but it says neither what happened nor
+// what to do. The usual cause is simply that `python run.py` is stopped or
+// still restarting, so say that. Any other error (a 500 with a detail, say)
+// is already a real message and is shown as it is.
+const NETWORK_FAILURE = /failed to fetch|networkerror|load failed/i;
+
+export function unreachableReason(e: unknown): string {
+  const msg = (e as Error | null)?.message || "";
+  if (!msg || e instanceof TypeError || NETWORK_FAILURE.test(msg)) {
+    return "The server is not answering -- it is stopped or still restarting. " +
+      "Start it with \"python run.py\" and this page will reconnect by itself within a few seconds";
+  }
+  return msg;
 }
 
 function sameOrder(a: string[], b: string[]): boolean {
