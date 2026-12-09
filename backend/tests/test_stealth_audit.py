@@ -112,10 +112,11 @@ class TestInstagramSearchUsesTheBrowser:
         assert [h.username for h in sweep.hits] == ["a"]
         ctx.request.get.assert_not_called()                 # no second HTTP client
         url, headers = tab.evaluate.call_args.args[1]
-        assert url.startswith("/api/v1/users/search/?q=globe%20capital")   # same origin
+        assert url.startswith("/api/v1/fbsearch/topsearch_flat/?query=globe%20capital")  # same origin
         assert "user-agent" not in {k.lower() for k in headers}   # swapped by the route
-        pattern, handler = tab.route.call_args.args
-        assert "users/search" in pattern and handler is ig._swap_to_app_ua
+        routes = {c.args[0]: c.args[1] for c in tab.route.call_args_list}
+        assert set(routes) == set(ig.APP_UA_ROUTES)
+        assert all(h is ig._swap_to_app_ua for h in routes.values())
 
     @pytest.mark.asyncio
     async def test_the_tab_is_opened_once_and_reused(self, monkeypatch):

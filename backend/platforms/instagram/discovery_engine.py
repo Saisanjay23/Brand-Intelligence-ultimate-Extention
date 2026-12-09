@@ -617,15 +617,22 @@ def timeline_latest_post(blob: Any, username: str = "") -> str:
 
 
 def iter_mobile_search_users(blob: Any, probe: Any = None) -> Iterator[InstagramUser]:
-    """Users from a mobile search payload (`api/v1/users/search/`)."""
+    """Users from a mobile search payload: `api/v1/users/search/` (`users[]`,
+    each a user) or `api/v1/fbsearch/topsearch_flat/` (`list[]`, each
+    `{position, user}`)."""
     probe = probe_or_null(probe)
     seen: set[str] = set()
-    users = blob.get("users", []) if isinstance(blob, dict) else []
+    users: list = []
     if isinstance(blob, dict):
-        # A 200 that parsed but carries no `users` key at all is the
+        if isinstance(blob.get("list"), list):
+            users = [e.get("user") if isinstance(e, dict) and isinstance(e.get("user"), dict)
+                     else None for e in blob["list"]]
+        else:
+            users = blob.get("users", []) or []
+        # A 200 that parsed but carries no `users`/`list` key at all is the
         # container being renamed, not an empty search -- an empty search
-        # still sends `users: []`.
-        (probe.hit if "users" in blob else probe.miss)(K_USERS)
+        # still sends `users: []` / `list: []`.
+        (probe.hit if ("users" in blob or "list" in blob) else probe.miss)(K_USERS)
     for node in users:
         if not isinstance(node, dict):
             continue
@@ -667,10 +674,29 @@ def parse_lines(text: str) -> Iterator[Any]:
 # no real client makes. Not yet re-verified live with the parameter added --
 # the sweep's own checks (non-200, `status: fail`, a missing `users` key) are
 # what would say so if Instagram answered it differently.
+#
+# THE ENDPOINT MOVED (2026-12-09). `users/search` began answering HTTP 404
+# (Instagram's "page not found" HTML) for every request, logged-in account and
+# app user-agent alike -- the route is gone, not refused. Measured live the
+# same day: `fbsearch/topsearch_flat` with `context=user` is still served on
+# the same origin, answers a browser UA with 400 "useragent mismatch" (so the
+# same app-UA rule below applies) and, with the app UA, 200 with the accounts
+# under `list[].user` and the same `has_more` / `page_token` / `rank_token`
+# paging. It is now the primary; `users/search` stays second in
+# SEARCH_ENDPOINTS so the sweep moves back by itself if the old route returns.
 MOBILE_SEARCH_API = (
+    "https://i.instagram.com/api/v1/fbsearch/topsearch_flat/"
+    "?query={q}&context=user&count={count}&search_surface=user_search_page"
+)
+LEGACY_SEARCH_API = (
     "https://i.instagram.com/api/v1/users/search/"
     "?q={q}&count={count}&search_surface=user_search_page"
 )
+# Tried in order on a keyword's FIRST page when the one before answers 404
+# (the route does not exist); the one that answers is remembered per session.
+SEARCH_ENDPOINTS = (MOBILE_SEARCH_API, LEGACY_SEARCH_API)
+# Paths the app user-agent is swapped in for -- every search endpoint above.
+APP_UA_ROUTES = ("**/api/v1/fbsearch/topsearch_flat/**", "**/api/v1/users/search/**")
 # Results asked for per page. It was 100, a size no Instagram client asks for;
 # measured, the server never filled it anyway (30-37 users came back per
 # keyword), so the page size costs nothing in yield -- the rest still arrives
@@ -1029,6 +1055,7 @@ class Discovery:
         # see `_search_tab` and the note above `_JS_PAGE_GET`.
         self._tab = None
         self._ua = ""                     # this account's app UA, see _app_ua
+        self._endpoint = 0                # index into SEARCH_ENDPOINTS that answers
         from backend.platforms.instagram import vendor_search
         self.vendor = vendor_search.active() if vendor is None else bool(vendor)
 
@@ -1049,7 +1076,8 @@ class Discovery:
             ua = await self._app_ua()
             handler = (_swap_to_app_ua if ua == MOBILE_UA
                        else functools.partial(_swap_to_app_ua, ua=ua))
-            await tab.route("**/api/v1/users/search/**", handler)
+            for pattern in APP_UA_ROUTES:
+                await tab.route(pattern, handler)
             await tab.goto("https://www.instagram.com/", wait_until="domcontentloaded",
                            timeout=self.a.timeout * 1000)
             # THIS IS THE WARM-UP, AND THE ONLY ONE. Session._warmup used to
@@ -1093,6 +1121,21 @@ class Discovery:
             uid = ""
         self._ua = app_ua_for(uid)
         return self._ua
+
+    async def _logged_out(self) -> bool:
+        """True only when the browser's cookie jar was read and it holds no
+        `sessionid` for instagram.com -- Instagram deletes that cookie when it
+        logs an account out. A jar that cannot be read is NOT taken as
+        logged out: the caller then keeps the ordinary broken-search path,
+        which leaves the keyword owed anyway."""
+        try:
+            jar = await self.ctx.cookies("https://www.instagram.com")
+        except Exception:
+            return False
+        if not isinstance(jar, list):
+            return False
+        return not any(c.get("name") == "sessionid" and c.get("value")
+                       for c in jar if isinstance(c, dict))
 
     async def _tab_warning(self) -> Optional[Signal]:
         """The warning Instagram is showing ON the search tab, or None.
@@ -1164,7 +1207,7 @@ class Discovery:
         answered (api:mobile-topsearch or the api:web-topsearch fallback).
 
         HOW, roughly in order:
-          1. Page through MOBILE_SEARCH_API up to `max_pages` times (or
+          1. Page through SEARCH_ENDPOINTS (topsearch_flat first) up to `max_pages` times (or
              DEFAULT_MAX_PAGES), following `page_token`/`rank_token`,
              absorbing new users into `by_name` until the API says
              `has_more: false` with no next token, or the page budget
@@ -1188,6 +1231,8 @@ class Discovery:
             return await vendor_search.sweep(keyword, tab, self.a, on_progress)
 
         out = Sweep(keyword=keyword, tab=tab)
+        if not isinstance(getattr(self, "_endpoint", None), int):
+            self._endpoint = 0
         # One tally per sweep of which targeted attributes Instagram still
         # serves -- see shared/schema_probe.py.
         probe = SchemaProbe()
@@ -1254,23 +1299,34 @@ class Discovery:
                 if cancelled(self.a):
                     out.stopped = "cancelled"
                     break
-                url = MOBILE_SEARCH_API.format(q=quote(keyword), count=SEARCH_PAGE_SIZE)
-                # ENCODED: these are opaque base64-ish tokens, and a `+`, `/`
-                # or `=` left raw is rewritten in transit -- the next page
-                # then silently comes back wrong or empty.
-                if page_token:
-                    url += f"&page_token={quote(str(page_token), safe='')}"
-                if rank_token:
-                    url += f"&rank_token={quote(str(rank_token), safe='')}"
-
-                res = await self._get(
-                    url,
-                    {
-                        "User-Agent": await self._app_ua(),
-                        "x-ig-app-id": "936619743392459",
-                        "accept": "application/json",
-                    },
-                )
+                headers = {
+                    "User-Agent": await self._app_ua(),
+                    "x-ig-app-id": "936619743392459",
+                    "accept": "application/json",
+                }
+                while True:
+                    url = SEARCH_ENDPOINTS[self._endpoint].format(
+                        q=quote(keyword), count=SEARCH_PAGE_SIZE)
+                    # ENCODED: these are opaque base64-ish tokens, and a `+`,
+                    # `/` or `=` left raw is rewritten in transit -- the next
+                    # page then silently comes back wrong or empty.
+                    if page_token:
+                        url += f"&page_token={quote(str(page_token), safe='')}"
+                    if rank_token:
+                        url += f"&rank_token={quote(str(rank_token), safe='')}"
+                    res = await self._get(url, headers)
+                    # A 404 on the first page means this ROUTE is gone (see
+                    # SEARCH_ENDPOINTS), not that the account was refused:
+                    # move to the next endpoint and remember it.
+                    if (res.status == 404 and page_no == 0 and not page_token
+                            and self._endpoint + 1 < len(SEARCH_ENDPOINTS)):
+                        from backend.shared.logging import get_logger as _gl
+                        _gl("instagram").warning(
+                            f"instagram: search endpoint {url.split('?')[0]} answered 404 -- "
+                            f"trying {SEARCH_ENDPOINTS[self._endpoint + 1].split('?')[0]}")
+                        self._endpoint += 1
+                        continue
+                    break
 
                 if res.status != 200:
                     out.stopped = f"http-{res.status}"
@@ -1330,6 +1386,23 @@ class Discovery:
                 if new_users > 0:
                     out.pages += 1
                     await _emit()
+
+                # topsearch_flat ANSWERS "NOBODY" WITH has_more STILL TRUE.
+                # Measured live 2026-12-09: a keyword with no accounts gets
+                # `status: ok, list: []` plus `has_more: true` and a fresh
+                # page_token, page after page -- where users/search said
+                # `has_more: false`. Read as before, every no-match keyword
+                # ended `empty-unconfirmed` and stayed owed forever. A first
+                # page that says `ok` with an empty list is the platform's
+                # answer, exactly what users/search's empty page was; it is
+                # filed `exhausted`, and the pushback check below still turns
+                # it back into `empty-unconfirmed` while Instagram is
+                # throttling this account.
+                if (page_no == 0 and seen_users == 0 and isinstance(data, dict)
+                        and data.get("status") == "ok" and isinstance(data.get("list"), list)):
+                    out.stopped = "exhausted"
+                    out.complete = True
+                    break
 
                 if self.a.max_results and len(by_name) >= self.a.max_results:
                     # Stop the instant the caller's own cap is satisfied --
@@ -1420,7 +1493,45 @@ class Discovery:
                 out.stopped = "cap:pages"
                 out.complete = False
 
-            if pushed_back:
+            # DID INSTAGRAM LOG THE ACCOUNT OUT? (added 2026-12-09)
+            #
+            # What happened that day: the account passed its login check at
+            # 06:22, and at 06:25 the first search answered HTTP 404, the web
+            # fallback answered 404 too, and the browser came back WITHOUT its
+            # `sessionid` cookie -- Instagram had logged the account out. The
+            # sweep filed it as a plain broken search (`http-404`), so the
+            # account stayed "ready", the keyword was retried on the same dead
+            # login, and nothing anywhere said "this account needs new
+            # cookies". Every later run would have done the same.
+            #
+            # Now: a search that found nobody and did not cleanly finish asks
+            # the browser whether it still holds the login cookie. If it does
+            # not, the sweep says so in words `classify_failure` reads as
+            # "expired" -- the runner takes the account out of rotation, the
+            # keyword stays owed (never "searched, nobody there"), and the web
+            # fallback is skipped: it answers a logged-out browser with a
+            # handful of accounts, which would close the keyword as covered.
+            logged_out = False
+            if (not pushed_back and not by_name
+                    and out.stopped not in ("exhausted", "cancelled")
+                    and await self._logged_out()):
+                logged_out = True
+                mobile_stop = out.stopped
+                out.stopped = "logged-out"
+                out.complete = False
+                out.error = (
+                    "login_required: the Instagram account was logged out -- its "
+                    "sessionid cookie is gone from the browser (the search answered "
+                    f"{mobile_stop or 'nothing'}). Add fresh cookies for this account.")
+                from backend.shared.logging import get_logger as _gl
+                _gl("instagram").warning(
+                    f"instagram: search for {keyword!r} failed ({mobile_stop}) and the "
+                    f"account is no longer logged in -- keyword left owed, account "
+                    f"handed back as expired")
+
+            if logged_out:
+                out.users = []
+            elif pushed_back:
                 # Keep what earlier pages already returned; ask nothing more
                 # of this account. `complete` stays False and the stop code
                 # makes the runner cool the session down and re-owe the

@@ -296,6 +296,8 @@ _STOP_PHRASES = {
     "mobile-api-failed-web-recovered": "fell back to the web API",
     "empty-unconfirmed": "came back empty without the platform confirming no results",
     "login": "hit a login wall",
+    # Instagram deleted the account's login cookie mid-run (2026-12-09).
+    "logged-out": "found the account logged out (add fresh cookies for it)",
     # The paid search vendor (see PROVIDER_STOPS above).
     "provider-auth": "were refused by the search vendor (API key rejected or missing)",
     "provider-error": "got no usable answer from the search vendor",
