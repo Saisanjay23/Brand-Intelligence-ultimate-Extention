@@ -66,7 +66,7 @@ except ImportError:
     except ImportError:
         sys.exit("pip install patchright  (or: pip install playwright && playwright install chromium)")
 
-from typing import Optional
+from typing import Callable, Optional
 
 from backend.config import hardware
 from backend.config.settings import settings
@@ -518,6 +518,10 @@ class Session:
         # when that wiring is in use (see _install_filter). Held so it is
         # not collected while Chrome still has requests paused on it.
         self._cdp = None
+        # (url substrings, rewrite) pairs: requests whose URL contains one of
+        # the substrings get their headers rewritten INSIDE the browser-level
+        # Fetch session -- see `rewrite_requests`.
+        self._header_rules: list[tuple[tuple[str, ...], Callable[[dict], dict]]] = []
         # An explicit platform id wins; otherwise it is read off the
         # subclass's module (backend.platforms.<id>.discovery_engine), which
         # is what lets every engine keep its current constructor untouched.
@@ -664,6 +668,12 @@ class Session:
         # byte-for-byte what it was before profiles existed.
         safe_cookies = normalize_cookies(self.cookies)
         await self.ctx.add_cookies(safe_cookies)
+        # Engines are handed the bare context; this is how one finds the
+        # session that owns it (see `rewrite_requests`).
+        try:
+            self.ctx._bi_session = self
+        except Exception:                                # noqa: BLE001
+            pass
         await self._install_filter()
         await self._warmup()
         return self.ctx
@@ -708,11 +718,48 @@ class Session:
             return TRANSPARENT_GIF, "image/gif"
         return None
 
+    async def rewrite_requests(self, url_parts: tuple[str, ...],
+                               rewrite: Callable[[dict], dict]) -> bool:
+        """Rewrite the headers of every request whose URL contains one of
+        `url_parts`, in Chrome's own browser-level Fetch session.
+
+        WHY NOT `page.route`. A Playwright route is the obvious tool and it
+        has a cost a person's browser never shows: Playwright switches the
+        HTTP cache OFF for any page with a route installed, so the Instagram
+        search tab re-downloaded every script bundle on every load -- traffic
+        no real visitor produces (measured: a cached script came back with a
+        full transfer size under a route, 0 bytes without). The Fetch session
+        that already filters trackers pauses only the URLs it is told to and
+        leaves the cache alone (checked locally 2026-12-09: rewritten
+        User-Agent arrives, cookies still sent, client hints gone, scripts
+        served from cache).
+
+        Returns False when the native filter is not in use (the caller keeps
+        its own fallback, e.g. a route)."""
+        if self._cdp is None:
+            return False
+        self._header_rules.append((tuple(url_parts), rewrite))
+        try:
+            await self._cdp.send("Fetch.enable", {"patterns": self._fetch_patterns()})
+        except Exception as e:                          # noqa: BLE001
+            self._header_rules.pop()
+            log.warning(f"header rewrite unavailable ({type(e).__name__}: {e})")
+            return False
+        return True
+
+    def _rewrite_for(self, url: str) -> Optional[Callable[[dict], dict]]:
+        for parts, fn in self._header_rules:
+            if any(p in url for p in parts):
+                return fn
+        return None
+
     def _fetch_patterns(self) -> list[dict]:
         """What Chrome should pause: a superset of what `_verdict` acts on
         (the handler re-checks), and nothing else."""
         stage = "Request"
         patterns = [{"urlPattern": f"*{t}*", "requestStage": stage} for t in BLOCKED_TRACKERS]
+        for parts, _fn in getattr(self, "_header_rules", ()):
+            patterns.extend({"urlPattern": f"*{p}*", "requestStage": stage} for p in parts)
         patterns.append({"urlPattern": "*", "resourceType": "Media", "requestStage": stage})
         if not self.load_images:
             patterns.append({"urlPattern": "*", "resourceType": "Image", "requestStage": stage})
@@ -741,8 +788,15 @@ class Session:
         nobody continues hangs its page for good."""
         rid = ev.get("requestId")
         try:
-            verdict = self._verdict(ev.get("request", {}).get("url", ""),
-                                    ev.get("resourceType", ""))
+            req = ev.get("request", {}) or {}
+            if rewrite := self._rewrite_for(req.get("url", "")):
+                headers = rewrite(dict(req.get("headers") or {}))
+                await cdp.send("Fetch.continueRequest", {
+                    "requestId": rid,
+                    "headers": [{"name": k, "value": str(v)} for k, v in headers.items()],
+                })
+                return
+            verdict = self._verdict(req.get("url", ""), ev.get("resourceType", ""))
             if verdict is None:
                 await cdp.send("Fetch.continueRequest", {"requestId": rid})
                 return

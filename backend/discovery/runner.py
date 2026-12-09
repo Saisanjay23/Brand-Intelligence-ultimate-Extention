@@ -103,7 +103,10 @@ _PLATFORM_INTER_KEYWORD_DELAY: dict[str, float] = {
     "youtube": 0.0,
     "telegram": 0.0,
     "facebook": 12.0,
-    "instagram": 8.0,
+    # 8 -> 5 (2026-12-09): each Instagram sweep now spends ~3s typing the
+    # keyword into the search box before its deep search, so the time
+    # between two deep searches stays ~8s (stealth/levels.py says the same).
+    "instagram": 5.0,
     # The same Meta account as Instagram, so the same care.
     "threads": 8.0,
 }

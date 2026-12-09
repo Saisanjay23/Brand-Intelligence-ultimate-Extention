@@ -182,6 +182,11 @@ class Settings(BaseSettings):
     # ANALYSIS ONLY. Searching for keywords (discovery) still needs an
     # account or the vendor above: a logged-out search returns a login page.
     instagram_analysis_no_login: bool = True
+    # Type each discovery keyword into instagram.com's own search box before
+    # the deep search, so every deep search sits behind the ordinary web
+    # search a person makes (see instagram/discovery_engine.py
+    # `_type_in_search_box`). Off = the deep search alone, as before.
+    instagram_search_box_typing: bool = True
     # The no-login visits allowed per rolling hour, for this whole machine.
     # Not per account -- there is no account -- but per IP address, because
     # that is what Instagram counts for a logged-out visitor (reported: about

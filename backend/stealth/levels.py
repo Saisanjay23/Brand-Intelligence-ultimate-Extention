@@ -63,7 +63,11 @@ _TABLE: dict[str, dict[str, dict[str, Optional[float]]]] = {
     # still drains. It only costs speed, and speed is what this trades away.
     # Set INSTAGRAM_STEALTH=standard to use every account at once again.
     "instagram": {
-        STANDARD: {"keyword_gap": 8.0, "page_gap": 4.5, "batch_gap": 3.5, "max_sessions": None},
+        # keyword_gap 8 -> 5 (2026-12-09): about three seconds of every gap is
+        # now spent typing the keyword into the search box first (see
+        # instagram/discovery_engine.py `_type_in_search_box`), so the time
+        # between two deep searches -- and the speed -- is what it was.
+        STANDARD: {"keyword_gap": 5.0, "page_gap": 4.5, "batch_gap": 3.5, "max_sessions": None},
         HIGH:     {"keyword_gap": 16.0, "page_gap": 7.0, "batch_gap": 9.0, "max_sessions": 1},
     },
     # Threads signs in with Instagram accounts, so a flag on one is a flag on

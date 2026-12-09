@@ -642,6 +642,46 @@ def iter_mobile_search_users(blob: Any, probe: Any = None) -> Iterator[Instagram
             yield user
 
 
+def search_box_users(blob: Any) -> list[InstagramUser]:
+    """Accounts from one SEARCH_BOX_QUERY response body (parsed JSON)."""
+    conn = None
+    if isinstance(blob, dict):
+        data = blob.get("data")
+        if isinstance(data, dict):
+            conn = data.get("xdt_api__v1__fbsearch__topsearch_connection")
+    out: list[InstagramUser] = []
+    seen: set[str] = set()
+    for entry in (conn or {}).get("users") or []:
+        node = entry.get("user") if isinstance(entry, dict) else None
+        user = user_from_node(node) if isinstance(node, dict) else None
+        if user and user.username.lower() not in seen:
+            seen.add(user.username.lower())
+            out.append(user)
+    return out
+
+
+def search_box_query_text(post_data: str) -> Optional[str]:
+    """The text a SEARCH_BOX_QUERY request searched for, from its form body;
+    None when it cannot be read."""
+    from urllib.parse import parse_qs
+    try:
+        variables = json.loads(parse_qs(post_data or "").get("variables", [""])[0])
+        return str(variables["data"]["query"])
+    except Exception:
+        return None
+
+
+def app_request_headers(headers: dict, ua: str = "") -> dict:
+    """A search request's headers as the app variant sends them: this
+    account's app User-Agent, and none of Chrome's Client Hints (an app does
+    not send them). Everything else -- cookies, fetch metadata -- stays the
+    browser's own. The same change `_swap_to_app_ua` makes on a route."""
+    out = {k: v for k, v in headers.items()
+           if not k.lower().startswith("sec-ch-ua") and k.lower() != "user-agent"}
+    out["User-Agent"] = ua or MOBILE_UA
+    return out
+
+
 def parse_lines(text: str) -> Iterator[Any]:
     """WHAT: yields every JSON object found in `text`, tolerating both a
     single JSON document and newline-delimited JSON. HOW: tries a whole-
@@ -697,6 +737,20 @@ LEGACY_SEARCH_API = (
 SEARCH_ENDPOINTS = (MOBILE_SEARCH_API, LEGACY_SEARCH_API)
 # Paths the app user-agent is swapped in for -- every search endpoint above.
 APP_UA_ROUTES = ("**/api/v1/fbsearch/topsearch_flat/**", "**/api/v1/users/search/**")
+# The same paths as plain substrings, for the browser-level rewrite
+# (stealth/browser.py::Session.rewrite_requests).
+APP_UA_PATHS = ("/api/v1/fbsearch/topsearch_flat/", "/api/v1/users/search/")
+
+# The web app's own search-box query (typed into instagram.com's search
+# panel): a POST to /api/graphql with this friendly name, the typed text in
+# variables.data.query, and the accounts under
+# data.xdt_api__v1__fbsearch__topsearch_connection.users[].user -- a handful
+# per query, which is why it is cover and fallback, never the primary.
+# NOT YET CHECKED LIVE (written 2026-12-09 while both test accounts were
+# logged out). If these names are wrong nothing breaks: the typing still
+# happens, the answer is simply not recognised, and the fallback below then
+# behaves exactly as it did before (see `_type_in_search_box`).
+SEARCH_BOX_QUERY = "PolarisSearchBoxRefetchableQuery"
 # Results asked for per page. It was 100, a size no Instagram client asks for;
 # measured, the server never filled it anyway (30-37 users came back per
 # keyword), so the page size costs nothing in yield -- the rest still arrives
@@ -811,15 +865,24 @@ DEFAULT_MAX_PAGES = 0
 WEB_SEARCH_API = "https://www.instagram.com/web/search/topsearch/?query={q}"
 
 
-async def web_search_users(ctx, keyword: str, timeout_s: int = 45, *, get=None) -> list[InstagramUser]:
-    """Query the web client's search endpoint. Only runs when the mobile API
-    produced nothing, see Discovery.sweep.
+async def web_search_users(ctx, keyword: str, timeout_s: int = 45, *, get=None,
+                           typed: Optional[list] = None) -> list[InstagramUser]:
+    """The web client's search, as the fallback when the mobile API produced
+    nothing (see Discovery.sweep).
+
+    `typed` (2026-12-09): the accounts Instagram's own search box returned
+    when the sweep typed the keyword into it (`Discovery._type_in_search_box`).
+    When given, that IS the answer and no request is made: the old
+    `/web/search/topsearch/` endpoint below answers 404 for everyone now, so
+    calling it only added a not-found request a real browser never sends.
 
     `get` is Discovery._get: the request then goes out from the account's own
     instagram.com tab with the BROWSER's user-agent -- this is the web
     client's own endpoint and answers a browser normally (measured 200), so
     there is nothing to disguise. Without it (a direct caller, a test) the
     old context HTTP client is used."""
+    if typed is not None:
+        return list(typed)
     if get is not None:
         res = await get(WEB_SEARCH_API.format(q=quote(keyword)),
                         {"x-ig-app-id": "936619743392459", "accept": "application/json"})
@@ -1056,6 +1119,8 @@ class Discovery:
         self._tab = None
         self._ua = ""                     # this account's app UA, see _app_ua
         self._endpoint = 0                # index into SEARCH_ENDPOINTS that answers
+        self._native_ua = False           # app UA swapped in the browser, not a route
+        self._typing_failed = 0           # search-box typing failures in a row
         from backend.platforms.instagram import vendor_search
         self.vendor = vendor_search.active() if vendor is None else bool(vendor)
 
@@ -1074,10 +1139,22 @@ class Discovery:
         try:
             tab = await self.ctx.new_page()
             ua = await self._app_ua()
-            handler = (_swap_to_app_ua if ua == MOBILE_UA
-                       else functools.partial(_swap_to_app_ua, ua=ua))
-            for pattern in APP_UA_ROUTES:
-                await tab.route(pattern, handler)
+            # THE SWAP HAPPENS IN THE BROWSER'S OWN REQUEST FILTER when it can
+            # (see Session.rewrite_requests): a route here switched the HTTP
+            # cache off for this tab, so every load re-downloaded Instagram's
+            # scripts. The route stays as the fallback, unchanged.
+            if not self._native_ua:
+                owner = getattr(self.ctx, "_bi_session", None)
+                try:
+                    self._native_ua = bool(owner is not None and await owner.rewrite_requests(
+                        APP_UA_PATHS, functools.partial(app_request_headers, ua=ua)))
+                except Exception:
+                    self._native_ua = False
+            if not self._native_ua:
+                handler = (_swap_to_app_ua if ua == MOBILE_UA
+                           else functools.partial(_swap_to_app_ua, ua=ua))
+                for pattern in APP_UA_ROUTES:
+                    await tab.route(pattern, handler)
             await tab.goto("https://www.instagram.com/", wait_until="domcontentloaded",
                            timeout=self.a.timeout * 1000)
             # THIS IS THE WARM-UP, AND THE ONLY ONE. Session._warmup used to
@@ -1121,6 +1198,93 @@ class Discovery:
             uid = ""
         self._ua = app_ua_for(uid)
         return self._ua
+
+    async def _type_in_search_box(self, keyword: str) -> Optional[list[InstagramUser]]:
+        """Type `keyword` into instagram.com's own search box, like a person,
+        and return the accounts the box showed (None when typing was skipped
+        or did not work).
+
+        WHY (2026-12-09). The deep search is an app-style API call made from a
+        web session. Alone, it is a session that "searches" hundreds of times
+        and never once uses the search box -- no typeahead query, none of the
+        UI events the web app logs around one. Typing first makes each deep
+        search sit behind the ordinary web search a person makes for the same
+        word, at the same moment. Costs about three seconds, taken out of the
+        pause between keywords (stealth/levels.py), so the speed is unchanged.
+        The box's five accounts are kept as the fallback when the deep search
+        fails, replacing the dead /web/search/topsearch/ request.
+
+        Best effort, never fatal: any failure returns None and the deep search
+        runs exactly as before. After three failures in a row (Instagram
+        reshaped its page) it stops trying for the session and says so once."""
+        from backend.config.settings import settings
+        if not getattr(settings, "instagram_search_box_typing", True) or self._typing_failed >= 3:
+            return None
+        tab = await self._search_tab()
+        if tab is None or not hasattr(tab, "get_by_placeholder"):
+            return None
+        want = keyword.strip().lower()
+        bodies: list[str] = []
+
+        async def _capture(resp) -> None:
+            try:
+                req = resp.request
+                if "/api/graphql" not in resp.url:
+                    return
+                if (req.headers.get("x-fb-friendly-name") or "") != SEARCH_BOX_QUERY:
+                    return
+                if (search_box_query_text(req.post_data or "") or "").strip().lower() != want:
+                    return
+                bodies.append(await resp.text())
+            except Exception:
+                pass
+
+        def _listener(resp) -> None:
+            asyncio.ensure_future(_capture(resp))
+
+        tab.on("response", _listener)
+        try:
+            box = tab.get_by_placeholder("Search").first
+            if not await box.is_visible():
+                await tab.get_by_role("link", name="Search").first.click(timeout=5000)
+                await asyncio.sleep(random.uniform(0.9, 1.6))
+            # force: the panel lays a button over the input until it is focused
+            await box.click(timeout=5000, force=True)
+            await tab.keyboard.press("Control+A")
+            await tab.keyboard.press("Backspace")
+            for ch in keyword:
+                await tab.keyboard.type(ch)
+                await asyncio.sleep(random.uniform(0.07, 0.21))
+            deadline = time.monotonic() + 4.0
+            while not bodies and time.monotonic() < deadline and not cancelled(self.a):
+                await asyncio.sleep(0.2)
+        except Exception as e:
+            self._typing_failed += 1
+            if self._typing_failed == 3:
+                from backend.shared.logging import get_logger as _gl
+                _gl("instagram").warning(
+                    f"instagram: typing into the search box failed 3 times in a row "
+                    f"({type(e).__name__}: {str(e)[:120]}) -- deep search continues "
+                    f"without it for this session")
+            return None
+        finally:
+            try:
+                tab.remove_listener("response", _listener)
+            except Exception:
+                pass
+        self._typing_failed = 0
+        if not bodies:
+            # Typed, but no answer was recognised: None, never [] -- an empty
+            # list here would be taken by the fallback as "Instagram's own
+            # search found nobody", a clean zero nobody measured.
+            return None
+        users: list[InstagramUser] = []
+        for body in bodies:
+            try:
+                users = search_box_users(json.loads(body)) or users
+            except Exception:
+                continue
+        return users
 
     async def _logged_out(self) -> bool:
         """True only when the browser's cookie jar was read and it holds no
@@ -1292,6 +1456,11 @@ class Discovery:
                     governor_for("instagram").record(warn)
                 except Exception:
                     pass
+
+            # THE PERSON-SHAPED SEARCH FIRST (see `_type_in_search_box`).
+            typed = None
+            if not pushed_back:
+                typed = await self._type_in_search_box(keyword)
 
             max_pages = int(getattr(self.a, "max_pages", 0) or 0) or DEFAULT_MAX_PAGES
             pages = (range(max_pages) if max_pages > 0 else itertools.count())
@@ -1574,7 +1743,7 @@ class Discovery:
                     [
                         ("api:mobile-topsearch", lambda: list(by_name.values())),
                         ("api:web-topsearch", lambda: web_search_users(
-                            self.ctx, keyword, self.a.timeout, get=self._get)),
+                            self.ctx, keyword, self.a.timeout, get=self._get, typed=typed)),
                     ],
                 )
                 out.users = chain.value or []
