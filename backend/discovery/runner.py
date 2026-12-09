@@ -40,6 +40,7 @@ from typing import Any, Optional
 from pymongo.errors import PyMongoError
 
 from backend.config.settings import settings
+from backend.database import storage_scope
 from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import discovery_job_repository as receipts
 from backend.database.repositories import new_window_repository as new_window_db
@@ -949,6 +950,7 @@ class DiscoveryJob:
     # keyword groups, so it holds the analyst's permutations and not only
     # the parents they hang off.
     keyword_plan: list[kw_groups.KeywordPlan]
+    quick_search_id: str = field(default="", kw_only=True)
     # The tabs each platform will actually sweep for THIS client, resolved
     # once in `start` from its `facebook_tabs` setting. Held on the job
     # rather than re-read per platform so the progress totals and the sweep
@@ -1536,6 +1538,7 @@ class DiscoveryRunner:
 
         job = DiscoveryJob(
             id=durable_id or uuid.uuid4().hex[:12], group_id=group_id, keyword_plan=plan,
+            quick_search_id=group_id if storage_scope.is_quick() else "",
             tabs={pid: tabs_for(pid, facebook_tabs) for pid in ready},
             durable=durable_id is not None,
             only_owed=only_owed,

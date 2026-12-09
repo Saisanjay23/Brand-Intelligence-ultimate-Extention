@@ -19,8 +19,7 @@ import importlib.util
 import re
 import sys
 from pathlib import Path
-
-import pytest
+from unittest.mock import MagicMock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -58,6 +57,26 @@ def _run_module():
 
 
 class TestDoctorMatchesRequirements:
+    def test_connection_messages_keep_mongo_credentials_private(self, monkeypatch):
+        import pymongo
+
+        from backend.database import connection
+
+        uri = "mongodb://example-user:example-password@db.invalid/test"
+        monkeypatch.setattr(connection.settings, "mongo_uri", uri)
+        driver = MagicMock()
+        monkeypatch.setattr(pymongo, "MongoClient", driver)
+        ok, detail = _run_module().mongo_ok()
+        assert ok and "example-password" not in detail
+        driver.return_value.__exit__.assert_called_once()
+
+        monkeypatch.setattr(connection, "_client", None)
+        monkeypatch.setattr(connection, "AsyncIOMotorClient", driver)
+        log = MagicMock()
+        monkeypatch.setattr(connection, "log", log)
+        assert connection.client() is driver.return_value
+        assert "example-password" not in str(log.mock_calls)
+
     def test_everything_the_doctor_demands_gets_installed(self):
         reqs = _requirements()
         demanded = {_norm(pip) for pip in _run_module().IMPORT_NAMES}

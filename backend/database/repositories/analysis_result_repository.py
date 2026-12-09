@@ -59,6 +59,7 @@ from bson.binary import Binary
 
 from backend.database import storage_scope
 from backend.database.connection import db
+from backend.database.repositories import quick_repository as quick_db
 from backend.shared.logging import get_logger
 
 log = get_logger("repositories.analysis_result")
@@ -277,6 +278,13 @@ async def get_screenshot(rid: str) -> Optional[bytes]:
     """
     if not rid:
         return None
+    if storage_scope.is_quick():
+        # Screenshots have no workspace field. Their saved row already has
+        # the owner, including rows created before this check existed.
+        result = await db()[storage_scope.name(RESULTS)].find_one(
+            {"_id": rid, **_live()}, {"org_id": 1})
+        if not result or await quick_db.get(result.get("org_id") or "") is None:
+            return None
     doc = await db()[storage_scope.name(SCREENSHOTS)].find_one({"_id": rid, **_live()})
     if not doc:
         return None

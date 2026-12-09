@@ -32,7 +32,7 @@ def client() -> AsyncIOMotorClient:
     global _client
     if _client is None:
         _client = AsyncIOMotorClient(settings.mongo_uri, serverSelectionTimeoutMS=5000)
-        log.info(f"mongo connected: {settings.mongo_uri}")
+        log.info("MongoDB client initialized")
     return _client
 
 

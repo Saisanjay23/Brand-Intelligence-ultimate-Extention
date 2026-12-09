@@ -8,8 +8,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from backend.shared.errors import ConflictError, NotFoundError, ValidationError
+from backend.database import storage_scope
 from backend.database.connection import db
+from backend.shared.errors import ConflictError, NotFoundError, ValidationError
 from backend.shared import keywords as _keywords
 
 CLIENTS = "clients"
@@ -204,18 +205,20 @@ async def upsert(
     platform_tab_limits: Optional[dict[str, dict[str, object]]] = None,
     cron: Optional[str] = None,
     keyword_groups: Optional[dict] = None,
+    *, create_if_missing: bool = True,
 ) -> dict:
     """`cron` is optional, a client with keywords but no cron only ever
     gets swept when `POST /discovery` is called for it explicitly; setting
     cron additionally schedules an automatic recurring sweep (see
     sessions/manager.py / services/scheduler_service.py).
 
-    Creates the client when it does not exist. For the "the analyst is
-    adding a NEW client" case use `create` instead, which refuses to
-    overwrite one that is already there -- see its docstring.
+    With create_if_missing=False, an edit of a missing client raises 404.
+    Use `create` for a new client whose id must be free.
     """
+    from pymongo import ReturnDocument
+
     now = datetime.now(timezone.utc)
-    await db()[CLIENTS].update_one(
+    doc = await db()[CLIENTS].find_one_and_update(
         {"_id": client_id},
         {
             "$set": _config_fields(
@@ -235,9 +238,11 @@ async def upsert(
             # that changes it afterward).
             "$setOnInsert": {"_id": client_id, "created_at": now, "order": int(now.timestamp() * 1000)},
         },
-        upsert=True,
+        upsert=create_if_missing,
+        return_document=ReturnDocument.AFTER,
     )
-    doc = await db()[CLIENTS].find_one({"_id": client_id})
+    if doc is None:
+        raise NotFoundError(f"client {client_id!r} not found")
     return _to_out(doc)
 
 
@@ -311,15 +316,18 @@ async def reorder(client_ids: list[str]) -> None:
 
 
 async def get(client_id: str) -> dict:
-    doc = await db()[CLIENTS].find_one({"_id": client_id})
-    if doc is None:
+    client = await try_get(client_id)
+    if client is None:
         raise NotFoundError(f"client {client_id!r} not found")
-    return _to_out(doc)
+    return client
 
 
 async def try_get(client_id: str) -> Optional[dict]:
     """Like `get`, but returns None instead of raising, for internal
     engine code that needs to check existence without a 404 semantics."""
+    # Client IDs are user-chosen and can equal an unrelated Quick search ID.
+    if storage_scope.is_quick():
+        return None
     doc = await db()[CLIENTS].find_one({"_id": client_id})
     return _to_out(doc) if doc else None
 

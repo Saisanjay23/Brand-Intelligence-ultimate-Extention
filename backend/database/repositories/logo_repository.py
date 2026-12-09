@@ -33,6 +33,7 @@ from typing import Any, Optional
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 
+from backend.database import storage_scope
 from backend.database.connection import db
 from backend.shared.errors import NotFoundError, ValidationError
 from backend.shared.imagehashing import ImageFingerprint
@@ -153,7 +154,7 @@ async def list_for_keywords(client_id: str, keywords: list[str]) -> list[dict]:
     "Reliance" configured on the Clients page against "reliance" carried on a
     discovery row must not be two different things.
     """
-    if not client_id:
+    if not client_id or storage_scope.is_quick():
         return []
     wanted = {k.strip().lower() for k in (keywords or []) if k and k.strip()}
     cur = db()[LOGOS].find({"client_id": client_id})

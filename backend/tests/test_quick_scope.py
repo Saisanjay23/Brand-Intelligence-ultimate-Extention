@@ -98,7 +98,8 @@ async def test_repository_reads_the_scoped_collection(monkeypatch):
     await results_db.get_screenshot("abc")
     with storage_scope.use(storage_scope.QUICK):
         await results_db.get_screenshot("abc")
-    assert log == ["analysis_screenshots", "quick_analysis_screenshots"]
+    # A Quick screenshot also needs a live parent result. No such row exists here.
+    assert log == ["analysis_screenshots", "quick_analysis_results"]
 
 
 def test_quick_sweep_report_is_never_mailed():
@@ -137,8 +138,11 @@ def test_mirror_keeps_everything_but_the_job_starts():
 
 
 def test_normal_routers_are_not_modified_by_mirroring():
+    from importlib import import_module
+
     from backend.api import analysis, discovery
-    import backend.api.quick  # noqa: F401 - building the mirror must not mutate these
+
+    import_module("backend.api.quick")  # Build the mirror before inspecting the originals.
 
     disc = {(r.path, m) for r in discovery.router.routes for m in r.methods}
     assert ("/discovery/jobs", "POST") in disc
@@ -172,6 +176,151 @@ def test_quick_ids_are_recognisable():
     assert quick_db.is_quick_id(sid)
     assert not quick_db.is_quick_id("acme-corp")
     assert not quick_db.is_quick_id("quick-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["analysis", "discovery"])
+async def test_job_routes_respect_workspace_and_expiry(kind, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from backend.api import analysis, discovery
+    from backend.database.repositories import client_repository
+    from backend.main import app
+
+    sid = "quick-example"
+    get_search = AsyncMock(return_value={"id": sid})
+    monkeypatch.setattr(quick_db, "get", get_search)
+    monkeypatch.setattr(quick_db, "record_job", AsyncMock())
+    # Both kinds of job finish immediately without using external services.
+    monkeypatch.setattr(client_repository, "try_get", AsyncMock(return_value=None))
+    runner = discovery.discovery_runner
+    monkeypatch.setattr(runner, "_client_read", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(runner, "platform_readiness", AsyncMock(return_value=([], {})))
+    monkeypatch.setattr(runner, "_alert_failures", lambda job: None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        if kind == "analysis":
+            body = {"urls": ["https://example.invalid"], "org_id": sid}
+            quick_start = await http.post("/quick/analysis/jobs", json=body)
+            normal_start = await http.post("/analysis/jobs", json=body)
+        else:
+            body = {"domain_keywords": ["example"]}
+            quick_start = await http.post(f"/quick/searches/{sid}/discovery", json=body)
+            normal_start = await http.post("/discovery/jobs", json={**body, "group_id": sid})
+        assert quick_start.status_code == normal_start.status_code == 202
+        quick_url = quick_start.json()["poll_url"]
+        normal_url = normal_start.json()["poll_url"]
+        assert quick_url.startswith(f"/quick/{kind}/jobs/")
+        assert (await http.get(quick_url)).status_code == (await http.get(normal_url)).status_code == 200
+        for cross_scope in (quick_url.removeprefix("/quick"), "/quick" + normal_url):
+            assert (await http.get(cross_scope)).status_code == 404
+            assert (await http.post(cross_scope + "/cancel")).status_code == 404
+        if kind == "analysis":
+            monkeypatch.setattr(analysis.analysis_runner, "screenshot", AsyncMock(return_value=b"test"))
+            path = "/items/test/screenshot"
+            image = await http.get(quick_url + path)
+            assert image.content == b"test"
+            assert image.headers["cache-control"] == "no-store"
+            assert (await http.get(quick_url.removeprefix("/quick") + path)).status_code == 404
+        else:
+            stored = AsyncMock()
+            monkeypatch.setattr(runner, "stored_state", stored)
+            assert (await http.get("/quick/discovery/jobs/" + "1" * 32)).status_code == 404
+            stored.assert_not_awaited()
+        get_search.return_value = None
+        assert (await http.get(quick_url)).status_code == 404
+        assert (await http.post(quick_url + "/cancel")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_quick_profile_filters_and_coverage_read_only_the_live_search(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from backend.api import discovery
+    from backend.main import app
+
+    sid = "quick-test"
+    search = AsyncMock(return_value={"id": sid, "individual_keywords": ["Jane"],
+                                     "domain_keywords": ["Brand"]})
+    monkeypatch.setattr(quick_db, "get", search)
+    find = AsyncMock(return_value=([], 0, {}))
+    monkeypatch.setattr(discovery.profiles_db, "find", find)
+    for name in ("get", "try_get"):
+        monkeypatch.setattr(discovery.clients_db, name, AsyncMock())
+    summary = AsyncMock(return_value={"cells": 0, "by_platform": {}, "by_outcome": {}})
+    monkeypatch.setattr(discovery.coverage_db, "summary", summary)
+    monkeypatch.setattr(discovery.coverage_db, "owed", AsyncMock(return_value=[]))
+    unplanned = AsyncMock(return_value=[])
+    monkeypatch.setattr(discovery.coverage_db, "unplanned", unplanned)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        profiles = f"/quick/discovery/profiles?group_id={sid}"
+        coverage = f"/quick/discovery/coverage/{sid}"
+        assert (await http.get(profiles + "&keyword_match_type=individual")).status_code == 200
+        assert find.await_args.kwargs["client_keywords"] == {
+            "name_keywords": ["Jane"], "domain_keywords": ["Brand"]}
+        assert (await http.get(coverage)).status_code == 200
+        plans = unplanned.await_args.args[2]
+        assert {(p.kw_type, p.search) for p in plans} == {("individual", "Jane"), ("domain", "Brand")}
+        search.return_value = None
+        assert (await http.get(profiles)).status_code == 404
+        assert (await http.get(coverage)).status_code == 404
+    find.assert_awaited_once()
+    summary.assert_awaited_once()
+    discovery.clients_db.get.assert_not_awaited()
+    discovery.clients_db.try_get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_saved_quick_readings_and_images_expire_with_their_search(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from backend.main import app
+
+    sid, rid = "quick-example", "saved-reading"
+    expires = datetime.now(timezone.utc) + timedelta(hours=1)
+    search = {"_id": sid, "expires_at": expires}
+    row = {"org_id": sid, "id": "item", "url": "https://example.invalid", "platform": "twitter",
+           "platform_name": "X", "status": "done", "result_id": rid}
+    # Stored shots historically carry only the result ID, bytes and their own expiry.
+    image = {"_id": rid, "png": b"saved", "expires_at": expires + timedelta(hours=1)}
+
+    async def find_search(query):
+        assert query["_id"] == sid
+        return search if expires > query["expires_at"]["$gt"] else None
+
+    collections = {name: AsyncMock() for name in ("quick_searches", "quick_analysis_results",
+                                                  "quick_analysis_screenshots", "analysis_screenshots")}
+    collections["quick_searches"].find_one.side_effect = find_search
+    collections["quick_analysis_results"].find_one.return_value = row
+    collections["quick_analysis_screenshots"].find_one.return_value = image
+    collections["analysis_screenshots"].find_one.return_value = image
+    monkeypatch.setattr(quick_db, "db", lambda: collections)
+    monkeypatch.setattr(results_db, "db", lambda: collections)
+    monkeypatch.setattr(results_db, "find", AsyncMock(return_value=([row], 1)))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        results = f"/quick/analysis/results?org_id={sid}"
+        screenshot = f"/quick/analysis/results/{rid}/screenshot"
+        assert (await http.get(results)).json()["items"][0]["result_id"] == rid
+        response = await http.get(screenshot)
+        assert response.content == image["png"]
+        assert response.headers["cache-control"] == "no-store"
+
+        # The search expires now. Its row and image have another hour of their own TTL.
+        monkeypatch.setattr(quick_db, "_now", lambda: expires)
+        assert (await http.get(results)).status_code == 404
+        assert (await http.get(screenshot)).status_code == 404
+        collections["quick_analysis_screenshots"].find_one.assert_awaited_once()
+        assert (await http.get(results.removeprefix("/quick"))).status_code == 200
+        response = await http.get(screenshot.removeprefix("/quick"))
+        assert response.content == image["png"]
+        assert response.headers["cache-control"] == "private, max-age=60"
 
 
 # -------------------------------------------------------------------- cleanup

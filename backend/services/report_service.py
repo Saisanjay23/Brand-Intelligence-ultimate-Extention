@@ -28,6 +28,7 @@ import asyncio
 import html
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from backend.database.repositories import client_repository as clients_db
 from backend.database.repositories import profile_repository as profiles_db
@@ -107,11 +108,11 @@ async def build_client_report(client_id: str) -> dict:
         "samples": [
             {
                 "name": r.get("display_name") or r.get("username") or "?",
-                "platform": r.get("platform", ""),
-                "url": r.get("url", ""),
+                "platform": r.get("platform") or "",
+                "url": r.get("url") or "",
                 "name_score": r.get("name_score"),
                 "logo_similarity": r.get("logo_similarity"),
-                "logo_tier": r.get("logo_match_tier", ""),
+                "logo_tier": r.get("logo_match_tier") or "",
             }
             for r in rows
         ],
@@ -187,6 +188,19 @@ def _cards(new: int, delta: int, total: int) -> str:
             f'{card("Total", total, "#F0F4F8")}</tr></table>')
 
 
+def _profile_link(sample: dict) -> str:
+    name = _E(sample["name"][:48])
+    url = (sample.get("url") or "").strip()
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return (f'<a href="{_E(url)}" style="color:#00E5FF;text-decoration:none;'
+                    f'font-size:13px;">{name}</a>')
+    except ValueError:
+        pass  # A malformed stored URL still has a displayable profile name.
+    return name
+
+
 def _sample_table(samples: list[dict]) -> str:
     if not samples:
         return ('<p style="color:#8A99AD;font-size:13px;">'
@@ -198,17 +212,17 @@ def _sample_table(samples: list[dict]) -> str:
                     f'#242B35;">{h}</th>' for h in ("Profile", "Platform", "Name", "Logo")))
     body = ""
     for s in samples:
-        logo = (f'{s["logo_similarity"]}% {_E(s["logo_tier"])}'
+        logo = (f'{_E(str(s["logo_similarity"]))}% {_E(s["logo_tier"])}'
                 if s.get("logo_similarity") is not None else "&mdash;")
+        name_score = _E(str(s["name_score"])) if s.get("name_score") is not None else "&mdash;"
         body += (
             f'<tr>'
-            f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;">'
-            f'<a href="{_E(s["url"])}" style="color:#00E5FF;text-decoration:none;'
-            f'font-size:13px;">{_E(s["name"])[:48]}</a></td>'
+            f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#F0F4F8;'
+            f'font-size:13px;">{_profile_link(s)}</td>'
             f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#F0F4F8;'
             f'font-size:12px;">{_E(s["platform"])}</td>'
             f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#F0F4F8;'
-            f'font-size:12px;">{s["name_score"] if s.get("name_score") is not None else "&mdash;"}</td>'
+            f'font-size:12px;">{name_score}</td>'
             f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#FDB71B;'
             f'font-size:12px;">{logo}</td></tr>')
     return (f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
@@ -260,7 +274,7 @@ def render_combined_html(rep: dict) -> str:
         rows += (
             f'<tr>'
             f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#F0F4F8;'
-            f'font-size:13px;">{_E(r["name"])[:36]}</td>'
+            f'font-size:13px;">{_E(r["name"][:36])}</td>'
             f'<td align="right" style="padding:8px 10px;border-bottom:1px solid #1B2129;'
             f'color:#36B5A0;font-size:13px;font-weight:700;">{v["new"]}</td>'
             f'<td align="right" style="padding:8px 10px;border-bottom:1px solid #1B2129;'
@@ -277,10 +291,10 @@ def render_combined_html(rep: dict) -> str:
         rows += (
             f'<tr>'
             f'<td style="padding:8px 10px;border-bottom:1px solid #1B2129;color:#F0F4F8;'
-            f'font-size:13px;">{_E(f["name"])[:36]}</td>'
+            f'font-size:13px;">{_E(f["name"][:36])}</td>'
             f'<td colspan="5" style="padding:8px 10px;border-bottom:1px solid #1B2129;'
             f'color:#FF6B6B;font-size:12px;">could not be read &mdash; '
-            f'{_E(f["error"])[:120]}</td></tr>')
+            f'{_E(f["error"][:120])}</td></tr>')
     note = _failed_note(rep)
     warning = (f'<div style="color:#FF6B6B;font-size:13px;font-weight:700;margin:0 0 10px;">'
                f'{_E(note)}</div>') if note else ""

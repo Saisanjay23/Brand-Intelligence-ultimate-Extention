@@ -224,8 +224,7 @@ async def update_client(body: ClientBody, client_id: str = Path(...)) -> dict:
     """404 when there is nothing at this id. Editing is deliberately not
     allowed to bring a client into existence: that path is POST, which is
     the one that checks the id is free."""
-    await clients_db.get(client_id)  # raises NotFoundError -> 404
-    return await clients_db.upsert(client_id=client_id, **_config(body))
+    return await clients_db.upsert(client_id=client_id, create_if_missing=False, **_config(body))
 
 
 @router.delete("/{client_id}", response_model=ClientOut, summary="Delete a client")

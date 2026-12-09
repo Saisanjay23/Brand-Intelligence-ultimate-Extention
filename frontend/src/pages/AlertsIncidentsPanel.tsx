@@ -91,6 +91,7 @@ export function AlertsIncidentsPanel() {
   const [subTab, setSubTab] = useState<SubTab>("incidents");
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
+  const [incidentRevision, setIncidentRevision] = useState(0);
   const [canary, setCanary] = useState<CanaryReport | null>(null);
   const [settings, setSettingsRaw] = useState<AlertSettings | null>(null);
   // Load failures, kept per source. One failed request used to leave
@@ -117,7 +118,7 @@ export function AlertsIncidentsPanel() {
   // click could otherwise land the slower Critical response under "All".
   const refreshSeq = useRef(0);
 
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
 
@@ -175,13 +176,13 @@ export function AlertsIncidentsPanel() {
 
   useEffect(() => {
     void refreshAll();
-  }, [refreshAll]);
+  }, [refreshAll, incidentRevision]);
 
 
   const handleDismissIncident = async (id: string) => {
     try {
       await alertsApi.dismissIncident(id);
-      setIncidents((prev) => prev.filter((i) => i.id !== id));
+      setIncidentRevision((v) => v + 1);
       toast.success("Incident dismissed");
     } catch (err: any) {
       toast.error(`Failed to dismiss: ${err.message}`);
@@ -194,6 +195,7 @@ export function AlertsIncidentsPanel() {
       const res = await alertsApi.clearAllIncidents();
       setIncidents([]);
       setCounts({});
+      setIncidentRevision((v) => v + 1);
       toast.success(`Cleared ${res.cleared} incident(s)`);
     } catch (err: any) {
       toast.error(`Failed to clear incidents: ${err.message}`);
@@ -288,7 +290,7 @@ export function AlertsIncidentsPanel() {
   };
 
   const criticalCount = counts.critical || 0;
-  const totalIncidents = incidents.length;
+  const totalIncidents = Object.values(counts).reduce((total, count) => total + count, 0);
 
   return (
     <div style={{ animation: "fadeUp 0.35s ease", display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -548,7 +550,7 @@ export function AlertsIncidentsPanel() {
           {/* Filter Pills */}
           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             {[
-              { id: "", label: `All Events (${incidents.length})` },
+              { id: "", label: `All Events (${totalIncidents})` },
               { id: "critical", label: `Critical (${counts.critical || 0})` },
               { id: "warning", label: `Warning (${counts.warning || 0})` },
               { id: "info", label: `Informational (${counts.info || 0})` },
@@ -582,7 +584,9 @@ export function AlertsIncidentsPanel() {
 
           {/* Incidents Stream */}
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-            {incidentsError ? (
+            {loading ? (
+              <div role="status">Loading incidents…</div>
+            ) : incidentsError ? (
               <div
                 style={{
                   textAlign: "center",
@@ -612,10 +616,7 @@ export function AlertsIncidentsPanel() {
               >
                 <div style={{ fontSize: "32px", marginBottom: "8px" }}>🛡️</div>
                 <div style={{ fontSize: "15px", fontWeight: 700, color: "var(--text-main, #FFFFFF)" }}>
-                  No Active Incidents
-                </div>
-                <div style={{ fontSize: "13px", color: "var(--text-muted, #98A2B3)", marginTop: "4px", maxWidth: "420px", margin: "4px auto 0" }}>
-                  All social platform sessions, API keys, and automated sweeps are operating normally without interruption.
+                  {severityFilter ? `No ${severityFilter} incidents` : "No incidents recorded"}
                 </div>
               </div>
             ) : (

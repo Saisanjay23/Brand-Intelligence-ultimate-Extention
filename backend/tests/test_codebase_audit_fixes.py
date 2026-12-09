@@ -79,6 +79,26 @@ class TestXlsxExport:
         resp, _, _ = self._export([{"a": 1}], filename="अदाणी.xlsx")
         resp.headers["content-disposition"].encode("latin-1")
 
+    def test_later_rows_can_introduce_fields(self):
+        _, cells, _ = self._export([
+            {"name": "First", "platform": "A"},
+            {"rank": 2, "name": "Second"},
+        ])
+        assert cells == [
+            ["name", "platform", "rank"],
+            ["First", "A", None],
+            ["Second", None, 2],
+        ]
+
+    def test_long_identifiers_and_error_like_text_round_trip(self):
+        identifier = "9876543210987654321"
+        _, cells, sheet = self._export([{
+            "handle": identifier, "numeric_id": int(identifier), "label": "#N/A",
+            "count": "123", "fraction": "0.25", "code": "0099",
+        }])
+        assert cells[1] == [identifier, identifier, "#N/A", 123, 0.25, "0099"]
+        assert [cell.data_type for cell in sheet[2]] == ["s", "s", "s", "n", "n", "s"]
+
 
 class TestAlertEmails:
     def test_values_are_escaped(self):

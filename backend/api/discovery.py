@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field
 
 from backend.analysis.runner import analysis_runner
 from backend.api.analysis import StartAnalysisAccepted
+from backend.api.quick_access import quick_keywords, require_job_scope
 from backend.api.models import (CancelResult, Cap, JobAccepted, JobStatus, Platform,
                                  PlatformState, PlatformStateList, SkippedInput)
 from backend.database.repositories import client_repository as clients_db
@@ -639,6 +640,7 @@ async def coverage(
     different statement and deliberately does not read as "all clear".
     """
     gid = group_id.strip()
+    search_keywords = await quick_keywords(gid)
     report = await coverage_db.summary(gid)
     items = await coverage_db.owed(gid, [platform.value] if platform else None)
     # KEYWORDS THE LEDGER HAS NEVER HEARD OF. A keyword added after a
@@ -660,7 +662,8 @@ async def coverage(
     try:
         from backend.discovery.runner import tabs_for
         from backend.shared import keywords as kw_groups
-        plans = kw_groups.build_plans(await clients_db.get(gid))
+        config = search_keywords if search_keywords is not None else await clients_db.get(gid)
+        plans = kw_groups.build_plans(config)
         check = coverage_db.in_scope(plans, None, lambda pid: tabs_for(pid, None))
         kept = [c for c in items if check(c)]
         retired = len(items) - len(kept)
@@ -731,6 +734,7 @@ async def get_job(
     client tick, and an idle sweep costs one request per wait window. See
     backend/shared/live_poll.py."""
     job = await discovery_runner.get(job_id)
+    await require_job_scope(job_id, job)
     if job is None:
         saved = await discovery_runner.stored_state(job_id)
         if saved is not None:
@@ -758,6 +762,7 @@ async def cancel_job(job_id: str) -> dict:
     lands in seconds rather than whenever the current keyword happened to
     finish. Profiles already written stay written: results are saved per
     completed sweep, not at the end."""
+    await require_job_scope(job_id, await discovery_runner.get(job_id))
     cancelled = await discovery_runner.cancel(job_id)
     return {"cancelled": cancelled}
 
@@ -863,8 +868,8 @@ async def list_profiles(
     # empty buckets, which _build_query treats as an impossible clause --
     # matching nothing is correct here, since there is no bucket to check
     # against, and quietly falling back to "all" would make the filter lie.
-    client_keywords = None
-    if keyword_match_type:
+    client_keywords = await quick_keywords(group_id)
+    if keyword_match_type and client_keywords is None:
         client = await clients_db.try_get(group_id)
         client_keywords = {
             "name_keywords": (client or {}).get("name_keywords") or [],

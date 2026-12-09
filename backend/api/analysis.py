@@ -39,8 +39,10 @@ from pydantic import BaseModel, Field
 
 from backend.analysis.runner import _TERMINAL as _TERMINAL_STATUSES
 from backend.analysis.runner import analysis_runner
+from backend.api.quick_access import require_job_scope, require_search
 from backend.api.models import (CancelResult, JobAccepted, JobStatus, SkippedInput,
                                  content_disposition)
+from backend.database import storage_scope
 from backend.database.repositories import analysis_result_repository as results_db
 from backend.shared import live_poll
 from backend.shared.errors import NotFoundError, ValidationError
@@ -91,7 +93,7 @@ class ExportXlsx(BaseModel):
     rows: list[dict[str, Any]] = Field(
         ..., min_length=1,
         description="Rows to write, typically each item's `legacy_row` or "
-                    "`incident_row`. Column order follows the first row's keys.",
+                    "`incident_row`. Columns appear in the order their keys are first seen.",
     )
 
 
@@ -251,6 +253,7 @@ async def get_job(
     about a tenth of a second after it is scraped rather than on the next
     client tick. See backend/shared/live_poll.py."""
     job = await analysis_runner.get(job_id)
+    await require_job_scope(job_id, job)
     if job is None:
         raise NotFoundError(
             f"no analysis job {job_id!r} -- results are memory-only and are not "
@@ -291,6 +294,7 @@ async def cancel_job(job_id: str) -> dict:
     outright once the grace period expires -- so this lands in seconds
     rather than whenever the current profile happened to finish. Profiles
     already scraped stay readable on the job and stay saved."""
+    await require_job_scope(job_id, await analysis_runner.get(job_id))
     return {"cancelled": await analysis_runner.cancel(job_id)}
 
 
@@ -303,6 +307,7 @@ async def screenshot(job_id: str, item_id: str, download: bool = False):
     only surviving proof it existed, since impersonating accounts are often
     removed before a report is acted on. Served from memory; it disappears
     with the job."""
+    await require_job_scope(job_id, await analysis_runner.get(job_id))
     data = await analysis_runner.screenshot(job_id, item_id)
     if data is None:
         raise NotFoundError(
@@ -314,7 +319,7 @@ async def screenshot(job_id: str, item_id: str, download: bool = False):
         content=data, media_type="image/png",
         headers={
             "Content-Disposition": f'{disposition}; filename="{item_id}.png"',
-            "Cache-Control": "private, max-age=60",
+            "Cache-Control": "no-store" if storage_scope.is_quick() else "private, max-age=60",
         },
     )
 
@@ -365,6 +370,8 @@ async def list_results(
     TTL monitor has not physically removed it yet -- see the repository's
     own note on why the index alone is not enough.
     """
+    if storage_scope.is_quick():
+        await require_search(org_id)
     docs, total = await results_db.find(
         org_id=org_id.strip(), platform=(platform or "").strip(),
         limit=limit, offset=offset,
@@ -396,7 +403,7 @@ async def saved_screenshot(result_id: str, download: bool = False):
         content=data, media_type="image/png",
         headers={
             "Content-Disposition": f'{disposition}; filename="{result_id}.png"',
-            "Cache-Control": "private, max-age=60",
+            "Cache-Control": "no-store" if storage_scope.is_quick() else "private, max-age=60",
         },
     )
 
@@ -436,27 +443,22 @@ async def export_xlsx(body: ExportXlsx):
     def _safe(v: object) -> object:
         if v is None:
             return ""
+        # Excel numbers retain at most 15 decimal digits. Profile IDs can
+        # be longer even when a caller supplies them as JSON integers.
+        if isinstance(v, int) and abs(v) >= 10**15:
+            return str(v)
         if isinstance(v, (int, float, bool)):
             return v
         s = str(v).strip()
-        if not s:
-            return ""
-        if s == "0" or (s.lstrip("-").isdigit() and not (len(s) > 1 and s.startswith("0"))):
-            try:
-                return int(s)
-            except ValueError:
-                pass
-        elif re.match(r"^-?\d+\.\d+$", s):
-            try:
-                return float(s)
-            except ValueError:
-                pass
+        digits = s.removeprefix("-").replace(".", "")
+        if len(digits) <= 15 and re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", s):
+            return float(s) if "." in s else int(s)
         return s
 
     wb = Workbook()
     ws = wb.active
     ws.title = "analysis"
-    cols = list(body.rows[0].keys())
+    cols = list(dict.fromkeys(key for row in body.rows for key in row))
     ws.append(cols)
     for row in body.rows:
         ws.append([_safe(row.get(c)) for c in cols])
@@ -469,7 +471,8 @@ async def export_xlsx(body: ExportXlsx):
     # does for typed text: it can never be evaluated, and nothing is added.
     for cells in ws.iter_rows():
         for cell in cells:
-            if cell.data_type == "f":
+            # Error literals such as "#N/A" are also profile text.
+            if cell.data_type in ("f", "e"):
                 cell.data_type = "s"
 
     buf = BytesIO()

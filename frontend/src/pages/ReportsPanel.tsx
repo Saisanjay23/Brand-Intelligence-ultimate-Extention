@@ -13,23 +13,22 @@
 // client and disturbing whatever an analyst has open.
 import { useEffect, useState } from "react";
 import { ReportPanel } from "../components/ReportPanel";
-import { listClients, refresh as refreshDirectory, useClientDirectory } from "../services/clientDirectory";
+import { refresh as refreshDirectory, useClientDirectory } from "../services/clientDirectory";
 
 export function ReportsPanel() {
-  const { clients, loaded } = useClientDirectory();
-  const [clientId, setClientId] = useState("");
+  const { clients, loaded, error } = useClientDirectory();
+  const [selectedClientId, setSelectedClientId] = useState("");
+  const clientId = clients.find((c) => c.client_id === selectedClientId)?.client_id
+    ?? clients[0]?.client_id ?? "";
 
   useEffect(() => {
     void refreshDirectory();
   }, []);
 
-  // Default to the first client so the panel is useful on arrival rather
-  // than showing an empty picker the operator has to act on first.
+  // Keep the fallback selected across later directory reorders.
   useEffect(() => {
-    if (!clientId && clients.length) setClientId(clients[0].client_id);
-  }, [clients, clientId]);
-
-  const options = clients.length ? clients : listClients();
+    setSelectedClientId(clientId);
+  }, [clientId]);
 
   return (
     <div style={{ padding: "24px", maxWidth: "1100px", margin: "0 auto",
@@ -60,14 +59,14 @@ export function ReportsPanel() {
         </span>
         <select
           value={clientId}
-          onChange={(e) => setClientId(e.target.value)}
+          onChange={(e) => setSelectedClientId(e.target.value)}
           style={{
             padding: "6px 10px", borderRadius: "8px", fontSize: "12px", fontWeight: 600,
             background: "var(--bg-inner)", color: "var(--text-main)",
             border: "1px solid var(--border-color)", minWidth: "220px",
           }}
         >
-          {options.map((c) => (
+          {clients.map((c) => (
             <option key={c.client_id} value={c.client_id}>
               {c.name || c.client_id}
             </option>
@@ -86,7 +85,8 @@ export function ReportsPanel() {
         <div style={{ fontSize: "13px", color: "var(--text-dim)", padding: "16px",
                       background: "var(--bg-surface)", borderRadius: "12px",
                       border: "1px solid var(--border-subtle)" }}>
-          {loaded ? "No clients configured yet." : "Loading clients…"}
+          {error ? `Could not load clients: ${error}`
+                 : loaded ? "No clients configured yet." : "Loading clients…"}
         </div>
       )}
     </div>

@@ -162,8 +162,9 @@ def mongo_ok() -> tuple[bool, str]:
 
         from backend.config.settings import settings
 
-        MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=1500).server_info()
-        return True, settings.mongo_uri
+        with MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=1500) as client:
+            client.server_info()
+        return True, "connected"
     except ImportError as e:
         # Before --setup there is no driver to ask with: say that, rather than
         # sending someone to look for a mongod that may be running fine.

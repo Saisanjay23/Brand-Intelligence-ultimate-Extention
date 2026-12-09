@@ -51,12 +51,13 @@ from backend.api import discovery as discovery_api
 from backend.api.analysis import StartAnalysis, StartAnalysisAccepted
 from backend.api.discovery import AnalyseValidated, StartDiscoveryAccepted
 from backend.api.models import Cap, Platform
+from backend.api.quick_access import require_search
 from backend.database import storage_scope
 from backend.database.repositories import quick_repository as quick_db
 from backend.discovery.runner import _TERMINAL as _DISCOVERY_TERMINAL
 from backend.discovery.runner import discovery_runner
 from backend.services import quick_cleanup
-from backend.shared.errors import (ConflictError, DomainError, NotFoundError,
+from backend.shared.errors import (ConflictError, DomainError,
                                    StorageUnavailableError, ValidationError)
 from backend.shared.logging import get_logger
 
@@ -279,20 +280,6 @@ async def _out(search: dict, *, with_counts: bool = True) -> QuickSearch:
     )
 
 
-async def _require_search(search_id: str) -> dict:
-    sid = (search_id or "").strip()
-    try:
-        search = await quick_db.get(sid)
-    except Exception as e:                               # noqa: BLE001
-        raise StorageUnavailableError(
-            f"Quick searches could not be read ({type(e).__name__}) -- try again") from e
-    if search is None:
-        raise NotFoundError(
-            "This quick search no longer exists -- it was deleted, or its "
-            f"{quick_db.RETENTION_HOURS} hours are up.")
-    return search
-
-
 def _merged(old: list[str], new: list[str]) -> list[str]:
     seen = {t.lower() for t in old}
     return list(old) + [t for t in new if t.lower() not in seen]
@@ -306,7 +293,7 @@ async def _start_sweep(search: dict, opts: dict) -> StartDiscoveryAccepted:
         raise ValidationError("Enter at least one keyword (a person name or a brand term).")
     lock = _start_locks.setdefault(sid, asyncio.Lock())
     async with lock:
-        fresh = await _require_search(sid)
+        fresh = await require_search(sid)
         last = fresh.get("last_discovery_job_id") or ""
         if last:
             running = await discovery_runner.get(last)
@@ -338,7 +325,9 @@ async def _start_sweep(search: dict, opts: dict) -> StartDiscoveryAccepted:
             # to the caller, which is what follows it.
             log.error(f"quick {sid}: sweep {job.id} started but could not be recorded "
                       f"on the search: {type(e).__name__}: {e}")
-    return StartDiscoveryAccepted(**discovery_runner.acceptance(job, skipped))
+    accepted = StartDiscoveryAccepted(**discovery_runner.acceptance(job, skipped))
+    accepted.poll_url = "/quick" + accepted.poll_url
+    return accepted
 
 
 # ------------------------------------------------------------------ routes
@@ -384,7 +373,7 @@ async def list_searches() -> QuickSearchList:
 
 @router.get("/searches/{search_id}", response_model=QuickSearch, summary="One quick search")
 async def get_search(search_id: str = Path(..., min_length=1, max_length=64)) -> QuickSearch:
-    return await _out(await _require_search(search_id))
+    return await _out(await require_search(search_id))
 
 
 @router.post("/searches/{search_id}/discovery", response_model=StartDiscoveryAccepted,
@@ -397,7 +386,7 @@ async def run_discovery(
     """Results land in the same search, deduplicated against what it
     already holds, exactly like re-running a client's sweep. Does NOT
     extend the search's 24 hours."""
-    search = await _require_search(search_id)
+    search = await require_search(search_id)
     return await _start_sweep(search, _settings(body))
 
 
@@ -408,7 +397,7 @@ async def delete_search(
 ) -> DeleteQuickSearchResult:
     """Irreversible: stops its running jobs, then deletes every profile,
     triage decision, coverage record and analysis reading it holds."""
-    search = await _require_search(search_id)
+    search = await require_search(search_id)
     removed = await quick_cleanup.remove(search, why="deleted by analyst")
     _start_locks.pop(search["id"], None)
     return DeleteQuickSearchResult(deleted=True, removed=removed)
@@ -425,11 +414,10 @@ async def delete_search(
              summary="Analyse pasted URLs inside a quick search")
 async def start_analysis(body: StartAnalysis) -> StartAnalysisAccepted:
     """Same as POST /analysis/jobs. `org_id` must be the quick search id."""
-    search = await _require_search(body.org_id)
+    search = await require_search(body.org_id)
     with storage_scope.use(storage_scope.QUICK):
         accepted = await analysis_api.start_analysis(body)
-    await _record_analysis(search["id"], accepted.job_id)
-    return accepted
+    return await _record_analysis(search["id"], accepted)
 
 
 @router.post("/discovery/profiles/analyse", response_model=StartAnalysisAccepted,
@@ -438,19 +426,21 @@ async def start_analysis(body: StartAnalysis) -> StartAnalysisAccepted:
 async def analyse_validated(body: AnalyseValidated) -> StartAnalysisAccepted:
     """Same as POST /discovery/profiles/analyse. `group_id` must be the
     quick search id."""
-    search = await _require_search(body.group_id)
+    search = await require_search(body.group_id)
     with storage_scope.use(storage_scope.QUICK):
         accepted = await discovery_api.analyse_validated(body)
-    await _record_analysis(search["id"], accepted.job_id)
-    return accepted
+    return await _record_analysis(search["id"], accepted)
 
 
-async def _record_analysis(search_id: str, job_id: str) -> None:
+async def _record_analysis(search_id: str, accepted: StartAnalysisAccepted) -> StartAnalysisAccepted:
+    job_id = accepted.job_id
     try:
         await quick_db.record_job(search_id, "analysis", job_id)
     except Exception as e:                               # noqa: BLE001
         log.error(f"quick {search_id}: analysis {job_id} started but could not be "
                   f"recorded on the search: {type(e).__name__}: {e}")
+    accepted.poll_url = "/quick" + accepted.poll_url
+    return accepted
 
 
 # ------------------------------------------------- everything else, mirrored

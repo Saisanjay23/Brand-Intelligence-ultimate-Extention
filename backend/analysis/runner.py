@@ -59,6 +59,7 @@ from backend.config.settings import settings
 from backend.platforms import registry
 from backend.platforms.scan_options import ScanOptions
 from backend.sessions import manager as sessions_engine
+from backend.database import storage_scope
 from backend.database.repositories import analysis_result_repository as results_db
 from backend.database.repositories import client_repository as clients_db
 from backend.shared import account_budget, meta_account
@@ -679,6 +680,7 @@ class AnalysisJob:
     """One Scrape-button press: the URLs it was given and how far it got."""
 
     id: str
+    quick_search_id: str = field(default="", kw_only=True)
     created_at: float = field(default_factory=time.time)
     status: str = QUEUED
     target_name: str = ""
@@ -1014,6 +1016,7 @@ class AnalysisRunner:
 
         job = AnalysisJob(
             id=uuid.uuid4().hex[:12], target_name=target_name.strip(),
+            quick_search_id=org_id if storage_scope.is_quick() else "",
             official_feed=official_feed.strip(), items=items, total=len(items),
             seed_by_url=seed_by_url or {}, org_id=org_id, domain=domain,
         )

@@ -19,7 +19,31 @@ THE DEFECTS THESE GUARD
      caps are both built on.
 """
 
+from unittest.mock import AsyncMock
+
+import pytest
+
 from backend.database.repositories.client_repository import _config_fields
+
+
+@pytest.mark.asyncio
+async def test_quick_search_with_same_id_as_client_cannot_read_its_config(monkeypatch):
+    from backend.database import storage_scope
+    from backend.database.repositories import client_repository as clients, logo_repository as logos
+    from backend.shared.errors import NotFoundError
+
+    client_id = "quick-collision"
+    collection = AsyncMock()
+    collection.find_one.return_value = {"_id": client_id, "domain": "client.example"}
+    monkeypatch.setattr(clients, "db", lambda: {"clients": collection})
+    monkeypatch.setattr(logos, "db", lambda: pytest.fail("Quick search read client logos"))
+    with storage_scope.use(storage_scope.QUICK):
+        assert await clients.try_get(client_id) is None
+        with pytest.raises(NotFoundError):
+            await clients.get(client_id)
+        assert await logos.list_for_keywords(client_id, ["brand"]) == []
+    collection.find_one.assert_not_awaited()
+    assert (await clients.get(client_id))["domain"] == "client.example"
 
 
 def fields(**over):
@@ -73,16 +97,40 @@ def test_flat_lists_synthesise_groups_when_no_groups_are_sent():
     assert out["keyword_groups"]["domain"] == [{"parent": "acme", "children": []}]
 
 
-def test_create_and_edit_normalise_a_client_identically():
-    """The whole reason the normaliser is shared. Same input through either
-    path must produce the same stored shape."""
-    same_input = dict(
-        name="Acme", domain="acme.com",
-        name_keywords=["jane doe"], domain_keywords=["acme"],
-        keyword_groups={"individual": [{"parent": "jane doe", "children": ["j doe"]}]},
-    )
+@pytest.mark.asyncio
+async def test_edit_updates_existing_client_and_returns_stored_fields(monkeypatch):
+    from pymongo import ReturnDocument
 
-    assert fields(**same_input) == fields(**same_input)
+    from backend.api import clients
+
+    collection = AsyncMock()
+    stored = {"_id": "acme", "name": "New", "order": 8, "scheduler_platforms": ["youtube"]}
+    collection.find_one_and_update.return_value = stored
+    monkeypatch.setattr(clients.clients_db, "db", lambda: {"clients": collection})
+    result = await clients.update_client(clients.ClientBody(name="New"), "acme")
+
+    query, change = collection.find_one_and_update.await_args.args
+    assert query == {"_id": "acme"}
+    assert collection.find_one_and_update.await_args.kwargs["return_document"] == ReturnDocument.AFTER
+    assert change["$set"] == fields(name="New", domain="")
+    assert change["$unset"] == {"platform_limits": ""}
+    assert result["name"] == "New" and result["order"] == 8
+    assert result["scheduler_platforms"] == ["youtube"]
+
+
+@pytest.mark.asyncio
+async def test_edit_cannot_recreate_a_concurrently_deleted_client(monkeypatch):
+    from backend.api import clients
+    from backend.shared.errors import NotFoundError
+
+    collection = AsyncMock()
+    # A separate existence check would see the client, but it is gone by the write.
+    collection.find_one.return_value = {"_id": "acme"}
+    collection.find_one_and_update.return_value = None
+    monkeypatch.setattr(clients.clients_db, "db", lambda: {"clients": collection})
+    with pytest.raises(NotFoundError):
+        await clients.update_client(clients.ClientBody(name="New"), "acme")
+    assert not collection.find_one_and_update.await_args.kwargs.get("upsert", False)
 
 
 def test_per_type_caps_stay_on_their_own_side():

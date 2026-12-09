@@ -117,6 +117,21 @@ class TestScrapedTextCannotBreakTheEmail:
         html = render_client_html(report(name="<img src=x onerror=alert(1)>"))
         assert "<img src=x" not in html
 
+    @pytest.mark.parametrize("url", ["file:///local/profile", "/relative", "https://[invalid"])
+    def test_non_web_profile_links_are_rendered_as_plain_names(self, url):
+        rep = report()
+        rep["samples"][0].update(url=url, name="Research & Review")
+        html = render_client_html(rep)
+        assert "Research &amp; Review" in html
+        assert "href=" not in html
+
+    def test_name_length_limit_counts_visible_characters(self):
+        rep = report()
+        rep["samples"][0].update(name="&" * 47 + "XY", url="https://example.com/a?x=1&y=2")
+        html = render_client_html(rep)
+        assert "&amp;" * 47 + "X</a>" in html
+        assert 'href="https://example.com/a?x=1&amp;y=2"' in html
+
 
 class TestPlainTextAlternative:
     def test_it_carries_the_same_three_numbers(self):

@@ -20,10 +20,14 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from itertools import islice
 from typing import Any
 
+from bson.codec_options import DEFAULT_CODEC_OPTIONS
 from pymongo import MongoClient
-from pymongo.errors import BulkWriteError, ConnectionFailure, ServerSelectionTimeoutError
+from pymongo.collection import Collection
+from pymongo.database import Database
+from pymongo.errors import BulkWriteError, ConnectionFailure, PyMongoError, ServerSelectionTimeoutError
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,11 +70,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Only compare document counts between source and target, do not write",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 1 <= args.batch_size <= sys.maxsize:
+        parser.error("--batch-size must be a positive integer within the platform limit")
+    return args
 
 
 def get_client(uri: str, label: str) -> MongoClient:
-    print(f"Connecting to {label} MongoDB: {uri.split('@')[-1] if '@' in uri else uri}...")
+    print(f"Connecting to {label} MongoDB...")
     try:
         c = MongoClient(uri, serverSelectionTimeoutMS=8000)
         c.admin.command("ping")
@@ -86,6 +93,71 @@ def get_client(uri: str, label: str) -> MongoClient:
         sys.exit(1)
 
 
+def _collections_to_drop(source: Database, target: Database, names: list[str]) -> set[str]:
+    if source.name.casefold() != target.name.casefold():
+        return set(names)
+
+    # URIs can differ in hostname, credentials or replica-set member while
+    # referring to exactly the same data. MongoDB's collection UUID survives
+    # all of those differences. Compare all candidates before the first write.
+    query = {"name": {"$in": names}}
+
+    def metadata(database: Database):
+        # URI options can otherwise decode UUIDs differently on each client.
+        return database.with_options(codec_options=DEFAULT_CODEC_OPTIONS).list_collections(filter=query)
+
+    source_ids = {c["name"]: c.get("info", {}).get("uuid") for c in metadata(source)}
+    existing = set()
+    for collection in metadata(target):
+        name = collection["name"]
+        target_id = collection.get("info", {}).get("uuid")
+        if not target_id or not source_ids.get(name) or source_ids[name] == target_id:
+            raise SystemExit(f"Refusing --drop-existing: cannot distinguish the target "
+                             f"collection '{target.name}.{name}' from the source.")
+        existing.add(name)
+    return existing
+
+
+def _copy_indexes(source: Collection, target: Collection) -> None:
+    for name, spec in source.index_information().items():
+        if name == "_id_":
+            continue
+        options = {k: spec[k] for k in ("unique", "partialFilterExpression", "expireAfterSeconds",
+                                         "sparse", "collation", "hidden") if k in spec}
+        try:
+            target.create_index(spec["key"], name=name, **options)
+        except PyMongoError as error:
+            raise SystemExit(f"Could not create index '{name}' on {target.name}: "
+                             f"{type(error).__name__}. Migration stopped.") from None
+
+
+def _insert_batch(target: Collection, batch: list[dict[str, Any]]) -> int:
+    try:
+        result = target.insert_many(batch, ordered=False)
+    except BulkWriteError as error:
+        # Driver errors can contain the entire source document. Report codes
+        # and counts, and never include the error object in the CLI output.
+        details = error.details or {}
+        errors = details.get("writeErrors", [])
+        concerns = details.get("writeConcernErrors", [])
+        inserted = details.get("nInserted", 0)
+        if (concerns or not errors or any(e.get("code") != 11000 for e in errors)
+                or inserted + len(errors) != len(batch)):
+            codes = [e.get("code") for e in errors + concerns]
+            raise SystemExit(f"Write failed for {target.name} (codes {codes}). Migration stopped.") from None
+        # A different unique index can also report 11000. Skipping its error
+        # would silently omit a new source document from the destination.
+        existing_ids = [batch[e["index"]]["_id"] for e in errors]
+        if target.count_documents({"_id": {"$in": existing_ids}}) != len(existing_ids):
+            raise SystemExit(f"Conflicting unique key on {target.name}. Migration stopped.") from None
+        return inserted
+    except PyMongoError as error:
+        raise SystemExit(f"Write failed for {target.name}: {type(error).__name__}. Migration stopped.") from None
+    if not result.acknowledged:
+        raise SystemExit(f"Unacknowledged write to {target.name}. Migration stopped.")
+    return len(batch)
+
+
 def main() -> None:
     args = parse_args()
     target_db_name = args.target_db if args.target_db else args.source_db
@@ -93,8 +165,8 @@ def main() -> None:
     print("=" * 65)
     print(" BRAND INTELLIGENCE - MONGODB MIGRATION TOOL")
     print("=" * 65)
-    print(f"Source: {args.source_uri} -> DB: {args.source_db}")
-    print(f"Target: {args.target_uri.split('@')[-1] if '@' in args.target_uri else args.target_uri} -> DB: {target_db_name}")
+    print(f"Source database: {args.source_db}")
+    print(f"Target database: {target_db_name}")
     print("=" * 65)
 
     source_client = get_client(args.source_uri, "SOURCE (Local)")
@@ -127,6 +199,7 @@ def main() -> None:
             print(f"{col_name:30} {s_cnt:15,} {t_cnt:15,} {status}")
         return
 
+    drop_names = _collections_to_drop(s_db, t_db, collections_to_migrate) if args.drop_existing else set()
     print("\nStarting migration...")
     start_total = time.time()
     total_docs_migrated = 0
@@ -136,69 +209,28 @@ def main() -> None:
         t_coll = t_db[col_name]
 
         total_source_docs = s_coll.count_documents({})
-        if total_source_docs == 0:
-            print(f"\n[SKIP] {col_name}: 0 documents.")
-            continue
-
-        if args.drop_existing:
+        if col_name in drop_names:
             print(f"\nDropping target collection '{col_name}' as requested...")
             t_coll.drop()
 
         print(f"\nProcessing '{col_name}' ({total_source_docs:,} documents)...")
+        if total_source_docs == 0 and not t_db.list_collection_names(filter={"name": col_name}):
+            t_db.create_collection(col_name)
+        _copy_indexes(s_coll, t_coll)
         cursor = s_coll.find({}, no_cursor_timeout=True)
-        batch: list[dict[str, Any]] = []
-        col_migrated = 0
-
+        col_processed = 0
+        col_inserted = 0
         try:
-            for doc in cursor:
-                batch.append(doc)
-                if len(batch) >= args.batch_size:
-                    try:
-                        t_coll.insert_many(batch, ordered=False)
-                    except BulkWriteError as bwe:
-                        # Ignore duplicate key errors (11000) if re-running
-                        write_errors = bwe.details.get("writeErrors", [])
-                        real_errors = [e for e in write_errors if e.get("code") != 11000]
-                        if real_errors:
-                            print(f"  Warning: {len(real_errors)} errors in batch: {real_errors[:2]}")
-                    col_migrated += len(batch)
-                    batch = []
-                    sys.stdout.write(f"\r  Migrated {col_migrated:,} / {total_source_docs:,} docs...")
-                    sys.stdout.flush()
-
-            if batch:
-                try:
-                    t_coll.insert_many(batch, ordered=False)
-                except BulkWriteError as bwe:
-                    write_errors = bwe.details.get("writeErrors", [])
-                    real_errors = [e for e in write_errors if e.get("code") != 11000]
-                    if real_errors:
-                        print(f"  Warning: {len(real_errors)} errors in final batch: {real_errors[:2]}")
-                col_migrated += len(batch)
-                sys.stdout.write(f"\r  Migrated {col_migrated:,} / {total_source_docs:,} docs...")
+            docs = iter(cursor)
+            while batch := list(islice(docs, args.batch_size)):
+                col_inserted += _insert_batch(t_coll, batch)
+                col_processed += len(batch)
+                sys.stdout.write(f"\r  Processed {col_processed:,} / {total_source_docs:,} docs...")
                 sys.stdout.flush()
-
-            print(f"\n  [OK] Done '{col_name}'.")
-            total_docs_migrated += col_migrated
-
-            # Copy indexes from source to target
-            indexes = s_coll.index_information()
-            for idx_name, idx_info in indexes.items():
-                if idx_name == "_id_":
-                    continue
-                keys = idx_info["key"]
-                options: dict[str, Any] = {"name": idx_name}
-                if "unique" in idx_info:
-                    options["unique"] = idx_info["unique"]
-                if "partialFilterExpression" in idx_info:
-                    options["partialFilterExpression"] = idx_info["partialFilterExpression"]
-                try:
-                    t_coll.create_index(keys, **options)
-                except Exception as e:
-                    print(f"    Index notice on {idx_name}: {e}")
-
         finally:
             cursor.close()
+        print(f"\n  [OK] {col_inserted:,} inserted, {col_processed - col_inserted:,} already present.")
+        total_docs_migrated += col_inserted
 
     elapsed = time.time() - start_total
     print("\n" + "=" * 65)
@@ -216,7 +248,7 @@ def main() -> None:
 
     print("\nNext Steps:")
     print("1. Update your .env (or server environment variables):")
-    print(f"   MONGO_URI=\"{args.target_uri}\"")
+    print("   Set MONGO_URI to the target connection string you supplied.")
     print(f"   MONGO_DB_NAME=\"{target_db_name}\"")
     print("2. Restart the backend service.")
     print("=" * 65)
