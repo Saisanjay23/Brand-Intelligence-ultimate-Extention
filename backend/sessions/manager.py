@@ -1277,6 +1277,36 @@ async def refresh_cookies(platform_id: str, session_id: str, cookies: list[dict]
     return ok
 
 
+async def missing_login_cookies(platform_id: str, ctx: Any) -> list[str]:
+    """The platform's required login cookies that a STARTED browser context
+    no longer holds -- [] when all are there, when the platform has none, or
+    when the jar cannot be read (unknown is left to the ordinary checks).
+
+    WHY (2026-12-09). Facebook logged the pooled account out between two
+    runs: the stored jar still had `c_user`/`xs`, the browser dropped them on
+    its first page load, and because the login probe was skipped ("proven
+    healthy 65m ago") every search then ran logged out, ended `stalled` with
+    nothing, and was retried on the same dead account -- ~100 s a search,
+    the account still "ready", nobody told to paste new cookies. This reads
+    the jar the platform just answered with: no request, no cost, and the
+    same required-cookie rule `refresh_cookies` already uses."""
+    if ctx is None:
+        return []
+    p = _get_platform(platform_id)
+    required = tuple(getattr(p, "required_cookies", ()) or ())
+    if not required:
+        return []
+    try:
+        jar = await ctx.cookies()
+    except Exception:
+        return []
+    if not isinstance(jar, list):
+        return []
+    have = {c["name"] for c in normalize_cookies(jar, getattr(p, "cookie_domain", ""))
+            if c.get("value")}
+    return [n for n in required if n not in have]
+
+
 def cookie_saver(platform_id: str, session_id: str):
     """An `on_cookies` callback bound to one pooled session, for
     stealth/browser.py::Session.stop(). Returns None when there is nothing

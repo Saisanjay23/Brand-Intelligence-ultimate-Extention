@@ -1822,6 +1822,20 @@ class AnalysisRunner:
                     if inner is not None:
                         inner.on_cookies = sessions_engine.cookie_saver(platform_id, session_id)
                     await _bounded(scraper.start(), f"{platform_id} browser start")
+                    # Logged out when the browser opened? No request needed --
+                    # see sessions_engine.missing_login_cookies. Anonymous runs
+                    # have no login to lose.
+                    if not session_item.get("anonymous") and (
+                            missing := await sessions_engine.missing_login_cookies(
+                                platform_id, getattr(inner, "ctx", None))):
+                        why = (f"logged out -- the platform removed its login "
+                               f"cookie(s) {', '.join(missing)}")
+                        await sessions_engine.mark_session_failed(
+                            platform_id, session_id, "expired", detail=why)
+                        raise RuntimeError(
+                            f"{registry.display_name(platform_id)} account "
+                            f"{session_item.get('identifier') or session_id} is {why}"
+                            " -- add fresh cookies for it under Sessions")
 
                     # SKIPPED WHEN THE ANSWER IS ALREADY KNOWN -- the same reasoning
                     # and the same PROVEN_FRESH_S window discovery/runner.py uses.

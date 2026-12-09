@@ -486,6 +486,12 @@ class _PlatformSweepRun:
     # endings worth a word to the analyst.
     stop_counts: "Counter[str]" = field(default_factory=Counter)
     sweep_errors: list[str] = field(default_factory=list)
+    # Why an account failed under a keyword that was then handed to another
+    # account (its stop is taken off the note, see `_requeue_keyword`). Read
+    # back when no account was left to finish it, so the note still names
+    # the cause ("logged out ... add fresh cookies") instead of a generic
+    # "every session failed".
+    session_failures: list[str] = field(default_factory=list)
 
     @property
     def incomplete(self) -> int:
@@ -2060,6 +2066,9 @@ class DiscoveryRunner:
             # keywords_total this used to leave with no note explaining it.
             if not prog.note:
                 prog.note = run.budget_note or setup_error or worker_error or (
+                    "no account left to search with -- "
+                    + " | ".join(run.session_failures[-2:])
+                    if run.session_failures else
                     "every available session for this platform failed or checkpointed -- "
                     "see the earlier failed sweep(s) for why")
             # THE CASE THIS LEDGER WAS BUILT FOR. `_MAX_CLAIM_ROUNDS` is
@@ -2409,6 +2418,19 @@ class DiscoveryRunner:
                         )
                         session.on_cookies = sessions_engine.cookie_saver(platform_id, session_id)
                         await session.start()
+                        # LOGGED OUT WHEN THE BROWSER OPENED? Checked even when
+                        # the probe below is skipped -- it costs no request.
+                        # See sessions_engine.missing_login_cookies.
+                        if missing := await sessions_engine.missing_login_cookies(
+                                platform_id, getattr(session, "ctx", None)):
+                            why = (f"logged out -- the platform removed its login "
+                                   f"cookie(s) {', '.join(missing)}")
+                            await sessions_engine.mark_session_failed(
+                                platform_id, session_id, "expired", detail=why)
+                            raise RuntimeError(
+                                f"{registry.display_name(platform_id)} account "
+                                f"{session_item.get('identifier') or session_id} is {why}"
+                                " -- add fresh cookies for it under /sessions")
                         # SKIPPED WHEN THE ANSWER IS ALREADY KNOWN -- see
                         # analysis/runner.py's identical reasoning.
                         if sessions_engine.proven_fresh(session_item):
@@ -2899,6 +2921,13 @@ class DiscoveryRunner:
                                 )
                                 fatal_kind[0] = "session"
                                 stop_reason = session_reason
+                                # Kept so the requeue can take this stop back
+                                # off the platform note if another account
+                                # then finishes the keyword -- see
+                                # `_requeue_keyword`.
+                                stats.setdefault("session_stops", []).append((
+                                    sweep_stopped, sweep_complete,
+                                    str(getattr(sweep, "error", "") or "")))
                                 # NOT DONE after all: the whole point of the
                                 # requeue is that another session re-runs this
                                 # tab, and `_requeue_keyword` only re-runs the
@@ -3303,6 +3332,16 @@ class DiscoveryRunner:
                 f"session(s) -- not re-queued again, whatever this attempt "
                 f"completed stands")
             return
+        # THE FAILED ATTEMPT IS NOT THE KEYWORD'S LAST WORD. Its stop
+        # (rate_limited, login, ...) was filed on the platform note; left
+        # there, a keyword another account then searched cleanly still showed
+        # the platform "partial" under a rate-limit warning (X, 2026-12-09).
+        # Taken back here, exactly like the same-run retry does; if every
+        # account fails, the give-up above files `session-failed` instead.
+        for s_stopped, s_complete, s_err in stats.pop("session_stops", None) or []:
+            run.unrecord_stop(s_stopped, s_complete, s_err)
+            if (detail := " ".join(str(s_err or s_stopped).split())[:200])                     and detail not in run.session_failures:
+                run.session_failures.append(detail)
         prog = run.prog
         # Roll back only what the UNFINISHED tabs contributed; the finished
         # ones keep their credit because they are not being run again.

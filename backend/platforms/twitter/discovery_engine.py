@@ -289,7 +289,13 @@ JS_DOM_USERS = """
 () => {
   const seen = new Set();
   const out = [];
-  for (const cell of document.querySelectorAll('[data-testid="UserCell"]')) {
+  // THE RESULTS COLUMN ONLY (2026-12-09). The page also renders UserCells in
+  // the right-hand "Who to follow" sidebar; on a search with no results those
+  // were the only cells, and three of X's suggestions (nytimes, ...) were
+  // saved as findings for a keyword that matched nobody.
+  const root = document.querySelector('[data-testid="primaryColumn"]') || document;
+  for (const cell of root.querySelectorAll('[data-testid="UserCell"]')) {
+    if (cell.closest('[data-testid="sidebarColumn"], aside')) continue;
     // the first /handle link in a cell is the account it belongs to
     const link = cell.querySelector('a[role="link"][href^="/"]');
     if (!link) continue;
@@ -1379,16 +1385,23 @@ class Discovery:
             # healthy sweep never pays for it, and when the payload shape
             # rotates, discovery degrades to "fewer fields" instead of to
             # "zero results, reported as success".
-            chain = await run_strategies(
-                f"twitter/search[{keyword!r}]",
-                [
-                    ("network:SearchTimeline", lambda: list(by_id.values())),
-                    ("dom:UserCell", lambda: dom_users(page)),
-                ],
-            )
-            out.users = chain.value or []
-            if chain.degraded:
-                out.source = "dom"
+            if out.stopped == "no-results" and not by_id:
+                # X SAID "No results for". Nothing on the page is a result
+                # then -- any UserCell left is a suggestion -- so the DOM
+                # fallback is not asked (it saved X's suggested accounts as
+                # findings for a keyword that matched nobody, 2026-12-09).
+                out.users = []
+            else:
+                chain = await run_strategies(
+                    f"twitter/search[{keyword!r}]",
+                    [
+                        ("network:SearchTimeline", lambda: list(by_id.values())),
+                        ("dom:UserCell", lambda: dom_users(page)),
+                    ],
+                )
+                out.users = chain.value or []
+                if chain.degraded:
+                    out.source = "dom"
 
             out.hits = [
                 user_to_row(u, keyword, source=out.source)
