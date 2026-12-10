@@ -25,7 +25,7 @@ import react from "@vitejs/plugin-react";
 // Overridable so a second backend (a branch, a test instance on another
 // port) can be pointed at without editing this file and forgetting to put
 // it back: BACKEND_ORIGIN=http://127.0.0.1:8001 npm run dev
-const BACKEND = process.env.BACKEND_ORIGIN || "http://127.0.0.1:8000";
+const BACKEND = process.env.BACKEND_ORIGIN || "http://127.0.0.1:8001";
 const proxy = Object.fromEntries(
   [
     "/discovery", "/analysis", "/sessions", "/health", "/media",

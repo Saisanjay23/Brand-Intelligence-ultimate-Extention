@@ -768,18 +768,30 @@ async def newest_post_via_search(ctx, username: str, timeout_s: float = 20.0) ->
 
         want = username.lower()
         best_ts = 0
+        videos, authors = 0, set()
         for text in responses:
             for blob in parse_lines(text):
                 for d in iter_dicts(blob):
                     author = d.get("author")
                     author_name = (author.get("uniqueId") or "").lower() if isinstance(author, dict) else ""
+                    if author_name and d.get("createTime") is not None:
+                        videos += 1
+                        authors.add(author_name)
                     if author_name != want:
                         continue
                     ts = _to_int(d.get("createTime"))
                     if ts and ts > best_ts:
                         best_ts = ts
+        # SAY WHAT THE LOOKUP SAW: a blank date has three different causes
+        # (no search answer at all, an answer with no videos, videos by
+        # other people only) and the log is the only place they differ.
+        log.info(
+            f"tiktok/last-post @{username}: {len(responses)} search answer(s), "
+            f"{videos} video(s) by {len(authors)} author(s), "
+            f"{'found ' + _epoch_to_iso(best_ts) if best_ts else 'none by this account'}")
         return _epoch_to_iso(best_ts) if best_ts else ""
-    except Exception:
+    except Exception as e:
+        log.warning(f"tiktok/last-post @{username}: lookup failed -- {type(e).__name__}: {e}")
         return ""
     finally:
         try:
@@ -1774,10 +1786,13 @@ class Discovery:
         authors. Best-effort: a failure here leaves the Top-tab results
         exactly as they were."""
         try:
-            if self.anonymous:
+            if self.anonymous or getattr(self.ctx, "is_extension", False):
                 # This task already owns the profile lock (the whole sweep
                 # is running inside anonymous_context), so reuse that
                 # context -- taking the lock again would deadlock.
+                # IN THE ANALYST'S CHROME (extension) the pass runs there
+                # too: opening a separate launched browser for it is exactly
+                # what running in that Chrome is meant to avoid.
                 found = (await search_users_in(
                     self.ctx, [out.keyword], max_results=self.a.max_results,
                     probe=probe,

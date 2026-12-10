@@ -51,6 +51,7 @@ from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import profile_repository as profiles_db
 from backend.discovery.runner import _TERMINAL as _TERMINAL_STATUSES
 from backend.discovery.runner import discovery_runner
+from backend.extension.bridge import bridge as extension_bridge, uses_extension
 from backend.shared import live_poll
 from backend.shared.errors import NotFoundError, ValidationError
 from backend.shared.pagination import DEFAULT_LIMIT, MAX_LIMIT
@@ -562,7 +563,13 @@ async def platforms() -> PlatformStateList:
         # (Instagram with HIKERAPI_KEY set): the runner will sweep it with no
         # session at all, so reporting its dead pool here would contradict
         # the "not ready means skipped" promise above.
-        state = "ready" if plat.discovery_vendor() else await registry.session_state(plat)
+        if uses_extension(pid):
+            # Runs in the analyst's own Chrome: ready exactly when the
+            # Brand-Intel extension is connected (the runner skips it
+            # otherwise, with that reason).
+            state = "ready" if extension_bridge.connected else "missing"
+        else:
+            state = "ready" if plat.discovery_vendor() else await registry.session_state(plat)
         items.append(PlatformState(
             platform=pid, name=plat.name, enabled=plat.enabled,
             session_state=state,

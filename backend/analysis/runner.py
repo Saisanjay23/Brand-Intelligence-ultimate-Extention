@@ -75,6 +75,7 @@ from backend.shared.pushback import wait_for_breaker
 from backend.shared.resilience import classify_failure
 from backend.shared.tasks import spawn
 from backend.stealth import levels as stealth_levels
+from backend.extension.bridge import bridge as extension_bridge, uses_extension
 
 log = get_logger("analysis.runner")
 
@@ -261,6 +262,36 @@ _PREFLIGHT_CONTROL_MIN = 3
 # that fires on a slow-but-working read would turn a good profile into an
 # error, which is the opposite of what it is for.
 _MIN_STEP_TIMEOUT_S = 120.0
+
+
+# ------------------------------------------------------ the analyst's Chrome
+# A platform listed in BROWSER_EXTENSION_PLATFORMS is analysed in the analyst's
+# own Chrome through the Brand-Intel extension (backend/extension/), with that
+# Chrome's login -- no pooled account is claimed and no cookie is copied. One
+# worker, because there is one Chrome login. Mirrors discovery/runner.py.
+def _extension_item() -> dict:
+    """The stand-in the one extension worker gets in place of a claimed
+    session: NO id, so no pool call has anything to act on, and `extension`
+    set so `_platform_worker` drives the analyst's Chrome."""
+    return {"id": "", "identifier": "your Chrome (extension)", "extension": True}
+
+
+def _chrome_budget_item(platform_id: str) -> dict:
+    """What account_budget counts the analyst's Chrome under. One login per
+    platform in that Chrome -- and Instagram and Threads are ONE Meta login
+    there (Threads signs in with the Instagram account), so they share one
+    count, as two pooled sessions with the same ds_user_id do
+    (shared/meta_account.py). Never handed to the pool."""
+    key = ("meta:chrome-extension" if meta_account.is_meta(platform_id)
+           else f"{platform_id}:chrome-extension")
+    return {"id": "chrome-extension", "identifier": "your Chrome (extension)",
+            "budget_key": key}
+
+
+def _extension_not_connected(platform_id: str) -> str:
+    return (f"not analysed -- {registry.display_name(platform_id)} is set to run in "
+            "your Chrome, but the Brand-Intel extension is not connected. Open Chrome, "
+            "check the extension shows ON, then run these URLs again")
 
 
 def _step_timeout_s() -> float:
@@ -1354,7 +1385,11 @@ class AnalysisRunner:
         # the queue is already empty.
         no_login_ran = False
         no_login_read = 0
-        if _no_login_wanted(platform_id) and run.queue and not job.cancel.is_set():
+        # Not when the platform runs in the analyst's Chrome: the no-login
+        # phase is a separate, launched browser -- exactly what the extension
+        # replaces -- and that Chrome reads the same public pages logged in.
+        if (_no_login_wanted(platform_id) and not uses_extension(platform_id)
+                and run.queue and not job.cancel.is_set()):
             no_login_ran = True
             no_login_read = await self._no_login_phase(job, run)
         via_account = len(run.queue)
@@ -1373,18 +1408,27 @@ class AnalysisRunner:
         while (rounds < _MAX_CLAIM_ROUNDS and run.queue and not job.cancel.is_set()
                and not run.hard_stop):
             rounds += 1
-            try:
-                plat, claimed = await self._claim_sessions(platform_id, want)
-            except Exception as e:
-                if rounds == 1:
-                    # Nothing to run with AT ALL -- the pool is empty, dead or
-                    # entirely rate-limited. Recorded as this platform's
-                    # failure detail so the analyst reads ConflictError's own
-                    # "no healthy sessions available -- please add more
-                    # cookies" on the rows rather than a generic message.
-                    setup_error = f"{type(e).__name__}: {e}"
-                    log.error(f"analysis job {job.id}: {platform_id} failed -- {setup_error}")
-                break
+            if uses_extension(platform_id):
+                if not await extension_bridge.wait_connected():
+                    run.hard_stop = _extension_not_connected(platform_id)
+                    log.error(f"[{platform_id}] {run.hard_stop}")
+                    break
+                plat, claimed = registry.get(platform_id), [_extension_item()]
+                log.info(f"[{platform_id}] analysing in your Chrome through the "
+                         "Brand-Intel extension -- no pooled account claimed")
+            else:
+                try:
+                    plat, claimed = await self._claim_sessions(platform_id, want)
+                except Exception as e:
+                    if rounds == 1:
+                        # Nothing to run with AT ALL -- the pool is empty, dead or
+                        # entirely rate-limited. Recorded as this platform's
+                        # failure detail so the analyst reads ConflictError's own
+                        # "no healthy sessions available -- please add more
+                        # cookies" on the rows rather than a generic message.
+                        setup_error = f"{type(e).__name__}: {e}"
+                        log.error(f"analysis job {job.id}: {platform_id} failed -- {setup_error}")
+                    break
             if not claimed:
                 break
 
@@ -1413,6 +1457,11 @@ class AnalysisRunner:
                     worker_error = f"{type(result).__name__}: {result}"
                     log.error(
                         f"analysis job {job.id}: {platform_id} worker failed -- {worker_error}")
+                    if uses_extension(platform_id):
+                        # The Chrome could not be used at all (extension gone,
+                        # or that Chrome logged out). No other login exists,
+                        # so say so on every URL instead of retrying it.
+                        run.hard_stop = f"not analysed -- {result}"
                 elif result:
                     session_died = True
 
@@ -1782,6 +1831,7 @@ class AnalysisRunner:
         progress = run.progress
         session_id = str(session_item.get("id") or "")
         label = session_item.get("identifier") or session_id or "anonymous"
+        in_chrome = bool(session_item.get("extension"))
         scraper = None
         held: Optional[tuple[str, str]] = None
 
@@ -1809,7 +1859,14 @@ class AnalysisRunner:
                     return False
                 try:
                     held = self._store.hold_session(platform_id, session_id)
-                    if session_item.get("anonymous"):
+                    if in_chrome:
+                        scraper = plat.scraper()(run.options, [])
+                        # The engine is unchanged; only its browser is swapped
+                        # for the analyst's Chrome (start() refuses when the
+                        # extension is gone or that Chrome is logged out).
+                        from backend.extension.session import ExtensionSession
+                        scraper.session = ExtensionSession(run.options, platform_id)
+                    elif session_item.get("anonymous"):
                         scraper = plat.scraper()(
                             run.options, [], anonymous=True,
                         )
@@ -1819,13 +1876,13 @@ class AnalysisRunner:
                             session_id=session_id,
                         )
                     inner = getattr(scraper, "session", None)
-                    if inner is not None:
+                    if inner is not None and not in_chrome:
                         inner.on_cookies = sessions_engine.cookie_saver(platform_id, session_id)
                     await _bounded(scraper.start(), f"{platform_id} browser start")
                     # Logged out when the browser opened? No request needed --
                     # see sessions_engine.missing_login_cookies. Anonymous runs
                     # have no login to lose.
-                    if not session_item.get("anonymous") and (
+                    if not session_item.get("anonymous") and not in_chrome and (
                             missing := await sessions_engine.missing_login_cookies(
                                 platform_id, getattr(inner, "ctx", None))):
                         why = (f"logged out -- the platform removed its login "
@@ -1846,7 +1903,12 @@ class AnalysisRunner:
                     # profile visit through the identical classify_failure ->
                     # mark_session_failed path, which is what already handles a
                     # session dying mid-job.
-                    if sessions_engine.proven_fresh(session_item):
+                    if in_chrome:
+                        # No pooled account to probe or mark: start() above
+                        # already checked that Chrome's login cookies, and a
+                        # wall on the first profile is caught per URL.
+                        pass
+                    elif sessions_engine.proven_fresh(session_item):
                         log.info(
                             f"[{platform_id}] login probe skipped -- proven healthy "
                             f"{(time.time() - float(session_item.get('last_ok') or 0)) / 60:.0f}m ago"
@@ -1901,8 +1963,14 @@ class AnalysisRunner:
                         daily_spent = ""
                         for _ in range(size):
                             try:
+                                # The analyst's Chrome keeps the account's visit
+                                # ceilings (Instagram's hourly + daily; none on
+                                # other platforms), counted under one key of its
+                                # own -- it is that person's real account.
                                 ok = await account_budget.hold(
-                                    platform_id, session_item, account_budget.PROFILE,
+                                    platform_id,
+                                    _chrome_budget_item(platform_id) if in_chrome else session_item,
+                                    account_budget.PROFILE,
                                     lambda: job.cancel.is_set() or bool(run.hard_stop),
                                     log=log, label=label)
                             except account_budget.DailyLimitReached as e:
@@ -1911,6 +1979,15 @@ class AnalysisRunner:
                             if not ok:
                                 break
                             took += 1
+                        if daily_spent and not took and in_chrome:
+                            # No other account to hand over to: stop, and the
+                            # URLs left are reported owed with this reason.
+                            run.hard_stop = (f"not analysed -- your Chrome's "
+                                             f"{registry.display_name(platform_id)} account "
+                                             f"reached its daily profile-visit limit "
+                                             f"({daily_spent}); run again after the reset")
+                            log.warning(f"{label}: {daily_spent}")
+                            break
                         if daily_spent and not took:
                             # THIS ACCOUNT IS DONE FOR THE DAY, NOT BROKEN.
                             # Rested until the reset; the URLs left are named
@@ -1944,6 +2021,17 @@ class AnalysisRunner:
                                     run.last_session_failure = (
                                         f"{label}: {it.comments or it.error}")
                                     self._requeue(job, run, it, label)
+                            if in_chrome:
+                                # ONE LOGIN, NO FAILOVER. Another round would
+                                # walk the same Chrome into the same wall, so
+                                # the platform stops here and every URL left
+                                # is reported owed with this reason.
+                                run.hard_stop = (
+                                    f"not analysed -- your Chrome's "
+                                    f"{registry.display_name(platform_id)} login was stopped "
+                                    f"({run.last_session_failure}). Check that Chrome, then "
+                                    "run these URLs again")
+                                log.error(f"[{platform_id}] {run.hard_stop}")
                             return True
                         if run.queue and run.inter_batch_delay > 0:
                             # `pause()` takes a MULTIPLIER on the configured median
@@ -2144,6 +2232,7 @@ class AnalysisRunner:
         # An anonymous session has no cookies, so there is nothing a row note
         # can say about them: it is never marked failed, never fatal.
         anonymous = bool(session_item.get("anonymous"))
+        in_chrome = bool(session_item.get("extension"))
         t0 = time.time()
         try:
             known = job.seed_by_url.get(it.url)
@@ -2217,9 +2306,10 @@ class AnalysisRunner:
                     # generic 15-minute step and walked into the same wait.
                     wait_s = float(getattr(row, "retry_after_s", 0) or 0)
                     extra = {"rate_limited_until": time.time() + wait_s} if wait_s > 0 else {}
-                    await sessions_engine.mark_session_failed(
-                        platform_id, session_item.get("id", ""), reason,
-                        detail=row.notes or row.status, **extra)
+                    if not in_chrome:
+                        await sessions_engine.mark_session_failed(
+                            platform_id, session_item.get("id", ""), reason,
+                            detail=row.notes or row.status, **extra)
                     fatal = True
                 elif row.status == "ERROR" and _browser_gone(row.notes or ""):
                     fatal = True
@@ -2240,8 +2330,9 @@ class AnalysisRunner:
             # says nothing about the session, so it is recorded against the
             # item/keyword and nowhere else.
             if (reason := classify_failure(e)) and not job.cancel.is_set() and not anonymous:
-                await sessions_engine.mark_session_failed(
-                    platform_id, session_item.get("id", ""), reason, detail=str(e))
+                if not in_chrome:
+                    await sessions_engine.mark_session_failed(
+                        platform_id, session_item.get("id", ""), reason, detail=str(e))
                 fatal = True
             elif _browser_gone(f"{type(e).__name__}: {e}") and not job.cancel.is_set():
                 fatal = True

@@ -367,6 +367,28 @@ class Settings(BaseSettings):
     discovery_max_seconds: float = 900
     headless: bool = True
 
+    # --- the Brand-Intel Chrome extension (chrome-extension/) ----------------
+    # Platforms whose DISCOVERY runs inside the analyst's own, everyday Chrome
+    # through the extension instead of in a browser this tool launches. Comma
+    # list of platform ids, e.g. "twitter". Empty = off: every platform keeps
+    # its pooled accounts and launched browser exactly as before.
+    #
+    # In extension mode no pooled account is claimed: the search runs as
+    # whoever that Chrome is logged in as. One Chrome = one login per
+    # platform, so the platform gets ONE worker. If the extension is not
+    # connected the platform is SKIPPED with that reason -- never swept as
+    # "nothing found".
+    browser_extension_platforms: str = ""
+    # Shared secret the extension must present to connect. Blank = generate
+    # one on first use and keep it in session/extension_token.txt (printed by
+    # `python -m backend.extension.token`). Paste it into the extension's
+    # options page once.
+    extension_token: str = ""
+    # Longest a single command to the extension (open a tab, run a script,
+    # read a response body) may take before it counts as failed. Page loads
+    # carry their own timeout from the engine.
+    extension_call_timeout_sec: float = 60.0
+
     # --- memory headroom before a browser starts ---------------------------
     # A browser worker is ~1.1 GB with a page open and ~1.6 GB with three tabs
     # (measured, see backend/config/hardware.py), and a job starts several at

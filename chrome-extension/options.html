@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Brand-Intel Browser Link</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; color: #1f2328; }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    p.sub { color: #59636e; margin-top: 0; }
+    label { display: block; font-weight: 600; margin: 18px 0 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit; border: 1px solid #d1d9e0; border-radius: 6px; }
+    .hint { color: #59636e; font-size: 12px; margin-top: 4px; }
+    button { margin-top: 18px; padding: 8px 16px; font: inherit; border-radius: 6px; border: 1px solid #1f883d; background: #1f883d; color: #fff; cursor: pointer; }
+    #status { margin-top: 24px; padding: 12px 14px; border-radius: 6px; background: #f6f8fa; border: 1px solid #d1d9e0; }
+    #status.on { background: #dafbe1; border-color: #4ac26b; }
+    #status.refused { background: #fff8c5; border-color: #d4a72c; }
+    #status.off { background: #ffebe9; border-color: #ff8182; }
+  </style>
+</head>
+<body>
+  <h1>Brand-Intel Browser Link</h1>
+  <p class="sub">Lets the Brand Intelligence tool on this computer run its searches in this Chrome, with this Chrome's own logins.</p>
+
+  <div id="status">Checking…</div>
+
+  <label for="token">Pairing token</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <div class="hint">Get it by running <code>python -m backend.extension.token</code> in the tool's folder.</div>
+
+  <label for="url">Backend address</label>
+  <input id="url" type="text" spellcheck="false" placeholder="ws://127.0.0.1:8001/extension/ws">
+  <div class="hint">Leave empty for the default (the extension copy of the tool on port 8001).</div>
+
+  <button id="save">Save and connect</button>
+
+  <script src="options.js"></script>
+</body>
+</html>

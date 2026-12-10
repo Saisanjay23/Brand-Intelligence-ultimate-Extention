@@ -54,6 +54,15 @@ def _isolate_audit_log(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _extension_mode_off(monkeypatch):
+    """Every test starts with NO platform routed through the Chrome
+    extension, whatever this machine's .env says (the extension copy sets
+    BROWSER_EXTENSION_PLATFORMS=twitter). Tests about the extension turn
+    it on themselves."""
+    monkeypatch.setattr(settings, "browser_extension_platforms", "")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_pushback_governors(monkeypatch):
     """Every test starts with healthy pacing governors.
 
@@ -151,3 +160,12 @@ def _no_real_email():
         mp.setattr(email_service.smtplib, "SMTP", _NoNetworkSMTP)
         mp.setattr(email_service.smtplib, "SMTP_SSL", _NoNetworkSMTP)
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_extension_reconnect_wait(monkeypatch):
+    """A run waits a few seconds for a briefly-disconnected Chrome extension
+    (extension/bridge.py::wait_connected). Tests decide connected or not up
+    front, so the wait is switched off; the grace itself has its own test."""
+    from backend.extension import bridge as _bridge
+    monkeypatch.setattr(_bridge, "RECONNECT_GRACE_S", 0.0)

@@ -47,16 +47,20 @@ from backend.shared.models.row import Row
 from backend.platforms.scan_options import captures_screenshot
 from backend.shared.text import name_score, normalized_host, parse_count, parse_normalized_url
 from backend.shared.walls import chrome_text, is_wall_url
+from backend.shared.logging import get_logger
 from backend.shared.pushback import CHALLENGED, EXPIRED, Signal, THROTTLED, governor_for
 from backend.platforms.tiktok.discovery_engine import (RE_CHECKPOINT, RE_GEOBLOCK,
                                                         RE_GONE, RE_LOGIN,
                                                         TikTokSession, TikTokUser,
+                                                        _video_id_to_iso,
                                                         geoblock_redirect,
                                                         newest_post_iso,
                                                         newest_post_via_search,
                                                         page_pushback,
                                                         profile_from, read_hydration,
                                                         search_users_in)
+
+log = get_logger("tiktok")
 
 # Kept for anything that still imports it. username_of() no longer needs it:
 # a profile is identified by an `@` first segment, and a route name can never
@@ -74,6 +78,32 @@ _HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,64}$")
 # The `Row.src["last_post"]` value that means "the newest post search happened
 # to show", i.e. a floor under the real date. analysis/runner.py keys on it.
 LAST_POST_LOWER_BOUND = "search-lowerbound"
+
+# The profile's OWN video tiles, as already rendered on the page this visit
+# loaded -- no click, no scroll, no extra request. Each tile links to
+# /@handle/video/<id> (or /photo/<id>), and a TikTok id carries its post
+# time in its top 32 bits, so the newest tile IS the last-post date.
+# Only links under this handle count: the "You may like" strip below the
+# grid links to other people's videos. Waits up to `ms` for tiles, since
+# the grid renders a moment after the page's own load.
+_JS_GRID_IDS = """
+async ([handle, ms]) => {
+  const want = '/@' + handle.toLowerCase() + '/';
+  const read = () => Array.from(document.querySelectorAll('a[href]'))
+    .map(a => a.getAttribute('href') || '')
+    .map(h => h.replace(/^https?:\\/\\/[^/]+/, ''))
+    .filter(h => h.toLowerCase().startsWith(want))
+    .map(h => (h.match(/\\/(?:video|photo)\\/(\\d{15,20})/) || [])[1])
+    .filter(Boolean);
+  const until = Date.now() + ms;
+  let ids = read();
+  while (!ids.length && Date.now() < until) {
+    await new Promise(r => setTimeout(r, 300));
+    ids = read();
+  }
+  return ids;
+}
+"""
 
 
 def _int_status(resp) -> Optional[int]:
@@ -573,6 +603,32 @@ class Scraper:
                     return row
 
             if not row.last_post_iso and not challenged:
+                # THE PROFILE'S OWN GRID, AS RENDERED. Measured live
+                # (2026-12-10, analyst's Chrome): @cyberfirm had 35 videos,
+                # posted that same day, 15 tiles on screen -- and the row
+                # came back with NO date and no reason, because the payload's
+                # itemList was empty and the username search showed other
+                # people's videos. The tiles were on the page the whole
+                # time. Reading them is free: nothing is clicked or loaded.
+                # (Where TikTok renders placeholders instead -- seen on the
+                # launched browser -- this finds nothing and the search
+                # below still runs.)
+                try:
+                    ids = await page.evaluate(_JS_GRID_IDS, [row.profile_id, 4000]) or []
+                except Exception as e:
+                    ids = []
+                    log.info(f"tiktok/last-post @{row.profile_id}: grid not readable -- {type(e).__name__}: {e}")
+                dates = sorted({d for d in (_video_id_to_iso(i) for i in ids) if d})
+                if dates:
+                    # The newest tile, pinned or not: a pinned video is still
+                    # a post, and the newest of all of them is the last one.
+                    row.last_post_iso = dates[-1]
+                    row.posts_seen = "yes"
+                    row.mark("last_post", "profile-grid")
+                log.info(f"tiktok/last-post @{row.profile_id}: {len(ids)} grid tile(s)"
+                         + (f", newest {dates[-1]}" if dates else ""))
+
+            if not row.last_post_iso and not challenged:
                 # the free, no-extra-navigation attempt above came up empty
                 # (it always does today, see module docstring), fall
                 # back to the CAPTCHA-free search-based lookup, one extra
@@ -595,6 +651,14 @@ class Scraper:
                     row.note(
                         "last post date came from search only -- a lower bound, "
                         "newer posts may exist"
+                    )
+                elif row.posts_seen != "no":
+                    # NEVER A SILENT BLANK. Neither the profile's own grid nor
+                    # a search turned up a post by this account; say so, so a
+                    # blank date is not read as "inactive".
+                    row.note(
+                        "last-post date unknown -- no video of this account was "
+                        "visible on its profile or in a search for its name"
                     )
 
             await self.screenshot(page, row)

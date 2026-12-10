@@ -1,0 +1,82 @@
+"""Where the Brand-Intel Chrome extension connects (see backend/extension/).
+
+    WS  /extension/ws       the extension's single live connection
+    GET /extension/status   is it connected? (never shows the token)
+
+WHO MAY CONNECT. The connection drives the analyst's logged-in Chrome, so
+two checks, both required:
+  1. the browser-set Origin header must be a chrome-extension:// origin --
+     an ordinary web page the analyst visits cannot open this socket as the
+     extension, because a page cannot forge its own Origin;
+  2. the first message must carry the pairing token (backend/extension/
+     token.py). It travels in the message, not the URL, so it never lands in
+     an access log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from backend.extension.bridge import bridge, extension_platforms
+from backend.extension.token import token_matches
+from backend.shared.logging import get_logger
+
+log = get_logger("extension")
+
+router = APIRouter(prefix="/extension", tags=["extension"])
+
+_HELLO_TIMEOUT_S = 10
+
+
+@router.get("/status")
+async def extension_status() -> dict:
+    """Whether the extension is connected, and which platforms use it."""
+    return {**bridge.status(), "platforms": sorted(extension_platforms())}
+
+
+@router.websocket("/ws")
+async def extension_socket(ws: WebSocket) -> None:
+    origin = ws.headers.get("origin", "")
+    if not origin.startswith("chrome-extension://"):
+        log.warning(f"refused an extension connection from origin {origin or '(none)'}")
+        await ws.close(code=4403)
+        return
+    await ws.accept()
+    try:
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=_HELLO_TIMEOUT_S)
+        hello = json.loads(raw)
+    except Exception:
+        await ws.close(code=4400)
+        return
+    if not isinstance(hello, dict) or hello.get("type") != "hello" \
+            or not token_matches(str(hello.get("token") or "")):
+        log.warning("refused an extension connection: wrong or missing pairing token")
+        await ws.send_text(json.dumps({"type": "refused", "reason": "wrong pairing token"}))
+        await ws.close(code=4401)
+        return
+
+    send_lock = asyncio.Lock()
+
+    async def send(text: str) -> None:
+        async with send_lock:
+            await ws.send_text(text)
+
+    async def close() -> None:
+        await ws.close(code=4409)
+
+    info = {"version": str(hello.get("version") or ""), "userAgent": str(hello.get("userAgent") or "")}
+    conn = await bridge.attach(send, close, info)
+    await send(json.dumps({"type": "welcome", "platforms": sorted(extension_platforms())}))
+    why = "extension disconnected"
+    try:
+        while True:
+            bridge.feed(await ws.receive_text())
+    except WebSocketDisconnect as e:
+        why = f"extension disconnected (code {e.code})"
+    except Exception as e:
+        why = f"extension connection failed: {type(e).__name__}: {e}"
+    finally:
+        bridge.detach(conn, why)

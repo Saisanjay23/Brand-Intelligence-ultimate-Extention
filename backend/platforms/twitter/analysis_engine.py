@@ -44,6 +44,8 @@ from backend.shared.pushback import (CHALLENGED, EXPIRED, THROTTLED, Signal,
                                      classify_response, governor_for,
                                      note_response)
 from backend.shared.warning_dialog import dialog_warning
+from backend.platforms.twitter.discovery_engine import (is_x_document, ssr_blobs)
+from backend.shared.text import iter_dicts
 from backend.platforms.twitter.discovery_engine import (ABOUT_QUERY,
                                                          _X_CONTENT_SELECTORS,
                                                          REPOSTS_QUERY,
@@ -79,7 +81,10 @@ def _on_login_page(url: str) -> bool:
     is a profile (and a suspended/deleted one has no payload, which is exactly
     when this is asked), so a prefix test read it as a dead session and
     quarantined a healthy account."""
-    return is_wall_url(url, ("login",)) or url_path(url).startswith("/i/flow/login")
+    # /i/jf/onboarding/... is X's newer login door (seen live 2026-12-10).
+    path = url_path(url)
+    return (is_wall_url(url, ("login",)) or path.startswith("/i/flow/login")
+            or path.startswith("/i/jf/onboarding"))
 
 
 def _on_access_page(url: str) -> bool:
@@ -568,6 +573,12 @@ class Scraper:
         found: list[TwitterUser] = []
         posts: list[str] = []
         got = asyncio.Event()
+        # Set once a timeline answer has been READ (dated or not). The profile
+        # answer lands first and the ~200KB timeline a moment later; read
+        # through the extension that gap is wider, and checking `posts` in it
+        # sent a profile with recent posts to the replies tab, whose newest
+        # reply (years old) was then reported as its last post (2026-12-10).
+        timeline_read = asyncio.Event()
         wanted = row.profile_id.lower()
         # Set on a THROTTLE (429, code 88): no reload, no extra tabs.
         rate_limited = False
@@ -586,6 +597,9 @@ class Scraper:
             failure -- an unreadable response costs one tier of one field,
             never the visit."""
             nonlocal rate_limited
+            if is_x_document(resp):
+                await _on_document(resp)
+                return
             try:
                 is_user = any(q in resp.url for q in USER_QUERIES)
                 is_tweets = any(q in resp.url for q in TWEETS_QUERIES)
@@ -619,6 +633,8 @@ class Scraper:
                         blob, wanted, ident.entity_id if ident else ""
                     ):
                         posts.append(iso)
+            if is_tweets:
+                timeline_read.set()
 
             # WHAT X SAID ABOUT THE REQUEST. Only X's own words are read
             # (x_error_text): a top-level errors array, a non-JSON error
@@ -644,6 +660,38 @@ class Scraper:
                 pushed.append(sig)
                 if sig.kind == THROTTLED:
                     rate_limited = True
+
+        async def _on_document(resp) -> None:
+            """X's new web client (2026-12) server-renders the profile and its
+            first timeline page into the HTML -- no UserByScreenName or
+            UserOriginalsTimeline call is made. The embedded answers are read
+            as those calls would have been. Richest copy of the profile first:
+            the page embeds a slim one (no counts) before the full one."""
+            if getattr(resp, "status", 200) != 200:
+                return
+            try:
+                text = await resp.text()
+            except Exception:
+                return
+            users: list[TwitterUser] = []
+            blobs = list(ssr_blobs(text, ("user_result_by_screen_name", "user_result_by_rest_id")))
+            for blob in blobs:
+                for u in iter_users(blob):
+                    if not wanted or u.handle.lower() == wanted:
+                        users.append(u)
+            users.sort(key=lambda u: (u.followers is None, not u.name))
+            found.extend(users)
+            ident = found[0] if found else None
+            had_tweets = False
+            for blob in blobs:
+                if any(d.get("__typename") == "Tweet" for d in iter_dicts(blob)):
+                    had_tweets = True
+                if iso := latest_post(blob, wanted, ident.entity_id if ident else ""):
+                    posts.append(iso)
+            if had_tweets:
+                timeline_read.set()
+            if found:
+                got.set()
 
         page.on("response", lambda r: spawn(on_response(r)))
 
@@ -841,6 +889,13 @@ class Scraper:
                     row.profile_name = name
                     row.name_score = name_score(name, row.target)
                     row.mark("name", "dom")
+            if not posts and row.posts_seen != "no" and not rate_limited:
+                # The account has posts but its timeline answer has not been
+                # read yet: give it its own window before any fallback.
+                try:
+                    await asyncio.wait_for(timeline_read.wait(), timeout=self.a.settle)
+                except asyncio.TimeoutError:
+                    pass
             if posts:
                 row.last_post_iso = max(posts)
                 row.posts_seen = "yes"
@@ -893,6 +948,10 @@ class Scraper:
                 if iso:
                     row.last_post_iso = iso
                     row.mark("last_post", "replies-tab")
+                    # Said on the row: this is the newest REPLY, read because
+                    # no original post was found. Silent, a missed posts list
+                    # passed off a years-old reply as the last post.
+                    row.note("last post read from the replies tab -- no original post was found")
                 if verdict := self._tab_wall(row, walls, "replies"):
                     if verdict != THROTTLED:
                         return row
@@ -1200,12 +1259,14 @@ class Scraper:
             account's country and creation date -- fields the profile
             header itself does not render."""
             try:
-                if ABOUT_QUERY not in resp.url:
+                doc = is_x_document(resp)
+                if not doc and ABOUT_QUERY not in resp.url:
                     return
                 text = await resp.text()
             except Exception:
                 return
-            for blob in parse_lines(text):
+            # x-web embeds the About answer in the /about page itself
+            for blob in (ssr_blobs(text) if doc else parse_lines(text)):
                 if about := about_account_from(blob):
                     found.append(about)
                     landed.set()
@@ -1285,12 +1346,14 @@ class Scraper:
             empty originals timeline and would otherwise look postless --
             see read_last_post's fallback order."""
             try:
-                if not any(q in resp.url for q in TWEETS_QUERIES):
+                doc = is_x_document(resp)
+                if not doc and not any(q in resp.url for q in TWEETS_QUERIES):
                     return
                 text = await resp.text()
             except Exception:
                 return
-            for blob in parse_lines(text):
+            # x-web embeds the replies timeline in the /with_replies page
+            for blob in (ssr_blobs(text) if doc else parse_lines(text)):
                 if iso := latest_post(blob, wanted, entity_id):
                     found.append(iso)
                     landed.set()
@@ -1356,12 +1419,19 @@ class Scraper:
         async def on_response(resp):
             """Collects the reposts-timeline payload."""
             try:
-                if REPOSTS_QUERY not in resp.url:
+                doc = is_x_document(resp)
+                if not doc and REPOSTS_QUERY not in resp.url:
                     return
                 text = await resp.text()
             except Exception:
                 return
-            for blob in parse_lines(text):
+            # only the profile's own answers -- the page also embeds the
+            # signed-in viewer, which says nothing about this profile
+            blobs = list(ssr_blobs(text, ("user_result_by_screen_name",))
+                         if doc else parse_lines(text))
+            if doc and not blobs:
+                return  # a page with no profile answer is not the answer
+            for blob in blobs:
                 if iso := latest_repost(blob, wanted, entity_id):
                     found.append(iso)
             landed.set()

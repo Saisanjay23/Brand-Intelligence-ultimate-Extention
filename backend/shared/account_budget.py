@@ -163,6 +163,10 @@ def _budget_account(platform_id: str, session_item: dict) -> str:
 
     if (session_item or {}).get("anonymous"):
         return NO_LOGIN_KEY.format(platform=platform_id)
+    # A caller that already knows the account (the analyst's Chrome, through
+    # the extension -- analysis/runner.py::_chrome_budget_item) names it.
+    if (session_item or {}).get("budget_key"):
+        return str(session_item["budget_key"])
     return meta_account.budget_key(
         platform_id, str(session_item.get("id") or ""), session_item.get("cookies"))
 

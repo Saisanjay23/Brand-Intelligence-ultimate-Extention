@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Brand-Intel Browser Link",
+  "version": "0.2.3",
+  "description": "Runs Brand Intelligence discovery in this Chrome, using its own logins. Talks only to the Brand Intelligence backend on this computer.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "storage",
+    "alarms",
+    "cookies"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://x.com/*",
+    "https://*.x.com/*",
+    "https://twitter.com/*",
+    "https://*.twitter.com/*",
+    "https://www.facebook.com/*",
+    "https://*.facebook.com/*",
+    "https://www.instagram.com/*",
+    "https://*.instagram.com/*",
+    "https://www.threads.net/*",
+    "https://www.threads.com/*",
+    "https://*.threads.com/*",
+    "https://*.threads.net/*",
+    "https://www.tiktok.com/*",
+    "https://*.tiktok.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_page": "options.html",
+  "action": {
+    "default_title": "Brand-Intel Browser Link"
+  }
+}

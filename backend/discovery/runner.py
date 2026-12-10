@@ -40,6 +40,9 @@ from typing import Any, Optional
 from pymongo.errors import PyMongoError
 
 from backend.config.settings import settings
+from backend.extension.bridge import bridge as extension_bridge
+from backend.extension.bridge import uses_extension
+from backend.extension.session import ExtensionSession
 from backend.database import storage_scope
 from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import discovery_job_repository as receipts
@@ -339,6 +342,20 @@ def _discovery_vendor(platform_id: str) -> str:
     plat = registry.PLATFORMS.get(platform_id)
     hook = getattr(plat, "discovery_vendor", None)
     return hook() if callable(hook) else ""
+
+
+# THE ANALYST'S OWN CHROME (backend/extension/). Stops that mean the one
+# login behind it was refused -- no other account can take the keyword over,
+# so the platform stops and every keyword left is recorded owed, by name.
+_EXTENSION_FATAL_STOPS = frozenset({"login", "checkpoint", "rate_limited"})
+
+
+def _extension_item() -> dict:
+    """The stand-in the one extension worker gets in place of a claimed
+    session: NO id (the pool is not involved -- the login lives in the
+    analyst's Chrome) and `extension` set so `_keyword_worker` drives that
+    Chrome instead of launching a browser."""
+    return {"id": "", "identifier": "your Chrome (extension)", "extension": True}
 
 
 def _vendor_item(vendor: str) -> dict:
@@ -1410,6 +1427,17 @@ class DiscoveryRunner:
             if not plat.enabled or not plat.can_discover:
                 skipped[platform_id] = "platform has no discovery phase"
                 continue
+            if uses_extension(platform_id):
+                # Runs in the analyst's own Chrome: the pool does not matter,
+                # the extension's connection does. Not connected = SKIPPED,
+                # with the reason, never swept as "nothing found".
+                if await extension_bridge.wait_connected():
+                    ready.append(platform_id)
+                else:
+                    skipped[platform_id] = (
+                        "set to run in your Chrome, but the Brand-Intel extension "
+                        "is not connected -- open Chrome and check it shows ON")
+                continue
             if _discovery_vendor(platform_id):
                 # A paid vendor answers this platform's searches (Instagram
                 # with HIKERAPI_KEY set): its session pool is irrelevant to
@@ -1940,13 +1968,19 @@ class DiscoveryRunner:
         # the pool is dead, which is the very case the vendor exists for.
         # One round: there is no second identity to fail over to.
         vendor = _discovery_vendor(platform_id)
-        max_rounds = 1 if vendor else await _claim_rounds_for(platform_id)
+        in_chrome = uses_extension(platform_id)
+        max_rounds = 1 if (vendor or in_chrome) else await _claim_rounds_for(platform_id)
 
         try:
             while rounds < max_rounds and run.queue and not job.cancel.is_set() and not run.hard_stop:
                 rounds += 1
                 try:
-                    if vendor:
+                    if in_chrome:
+                        plat_obj, claimed = registry.get(platform_id), [_extension_item()]
+                        log.info(
+                            f"[{platform_id}] searching in your Chrome through the "
+                            f"Brand-Intel extension -- no pooled account claimed")
+                    elif vendor:
                         plat_obj, claimed = registry.get(platform_id), [_vendor_item(vendor)]
                         log.info(
                             f"[{platform_id}] searching through {vendor} -- no account "
@@ -2338,6 +2372,10 @@ class DiscoveryRunner:
         # account-protecting machinery below -- the breaker, the per-account
         # ceilings, session verdicts -- has anything to protect.
         vendor = str(session_item.get("vendor") or "")
+        # Set when this platform runs in the analyst's own Chrome (see
+        # `_extension_item`): a real browser and a real login, but not a
+        # POOLED one -- nothing to quarantine, budget or hand over.
+        in_chrome = bool(session_item.get("extension"))
         # The platform's stealth level (stealth/levels.py) may set its own
         # median; every other platform keeps the table above.
         inter_keyword_delay = stealth_levels.value(
@@ -2403,6 +2441,14 @@ class DiscoveryRunner:
                         anon_cm = plat_obj.anonymous_context()()
                         ctx = await anon_cm.__aenter__()
                         make_discoverer = lambda o, _c=ctx: plat_obj.discoverer()(o, _c, anonymous=True)
+                        discoverer = make_discoverer(options)
+                    elif in_chrome:
+                        # The analyst's Chrome, through the extension. start()
+                        # refuses loudly when the extension is gone or the
+                        # Chrome is logged out of this platform.
+                        session = ExtensionSession(options, platform_id)
+                        await session.start()
+                        make_discoverer = lambda o, _s=session: plat_obj.discoverer()(o, _s.ctx)
                         discoverer = make_discoverer(options)
                     elif vendor:
                         # No browser context to hand over: the engine sends
@@ -2663,7 +2709,17 @@ class DiscoveryRunner:
                             # A vendor-served sweep has no session to blame
                             # (and nothing to hand the keyword to), so its
                             # exception is the keyword's last word, below.
-                            if (not vendor and (reason := classify_failure(e))
+                            if (in_chrome and classify_failure(e)
+                                    and not job.cancel.is_set()):
+                                # THE ONE LOGIN WAS REFUSED. No replacement
+                                # account exists, so the platform stops and
+                                # the rest is recorded owed (fatal "hard");
+                                # this keyword is recorded broken just below.
+                                fatal_kind[0] = "hard"
+                                run.hard_note = (
+                                    f"stopped early in your Chrome: {type(e).__name__}: {e}"
+                                    f" -- the remaining keywords are recorded as owed")
+                            if (not vendor and not in_chrome and (reason := classify_failure(e))
                                     and not job.cancel.is_set()):
                                 await sessions_engine.mark_session_failed(
                                     platform_id, session_id, reason, detail=str(e))
@@ -2877,7 +2933,12 @@ class DiscoveryRunner:
                             # exactly like the exception path above, so a
                             # session that fails THIS way is just as eligible
                             # for another worker to take over from.
-                            if vendor:
+                            if in_chrome:
+                                # NOT A POOLED ACCOUNT: nothing to quarantine.
+                                # A refused login is handled as a hard stop
+                                # just below, by its stop code.
+                                session_reason = None
+                            elif vendor:
                                 # NO ACCOUNT TO JUDGE. The vendor's refusals
                                 # read like session problems to
                                 # classify_failure ("HikerAPI key rejected"
@@ -2898,7 +2959,21 @@ class DiscoveryRunner:
                                 # left the account in rotation, still warned.
                                 if not session_reason and sweep_stopped in _PUSHBACK_STOPS:
                                     session_reason = classify_failure(sweep_stopped)
-                            if (vendor and sweep_stopped in resilience.PROVIDER_FATAL_STOPS
+                            if (in_chrome and sweep_stopped in _EXTENSION_FATAL_STOPS
+                                    and not job.cancel.is_set()):
+                                # YOUR CHROME WAS TOLD NO (logged out, a
+                                # challenge, or a rate limit). Every keyword
+                                # still queued would hit the same wall with
+                                # the same login, so the platform stops and
+                                # the rest is recorded owed -- by name.
+                                if fatal_kind[0] != "session":
+                                    fatal_kind[0] = "hard"
+                                stop_reason = sweep_stopped
+                                run.hard_note = (
+                                    f"stopped early in your Chrome: "
+                                    f"{getattr(sweep, 'error', '') or sweep_stopped}"
+                                    f" -- the remaining keywords are recorded as owed")
+                            elif (vendor and sweep_stopped in resilience.PROVIDER_FATAL_STOPS
                                     and not job.cancel.is_set()):
                                 # THE KEY OR THE BALANCE, NOT THE KEYWORD.
                                 # Every keyword still queued would draw the
@@ -2956,7 +3031,8 @@ class DiscoveryRunner:
                                      and item.attempts < _MAX_KEYWORD_ATTEMPTS)
                         if tab in resolved and not retryable:
                             hard_stop = (sweep_stopped == "flood-wait"
-                                         or (vendor and sweep_stopped in resilience.PROVIDER_FATAL_STOPS))
+                                         or (vendor and sweep_stopped in resilience.PROVIDER_FATAL_STOPS)
+                                         or (in_chrome and sweep_stopped in _EXTENSION_FATAL_STOPS))
                             await self._settle_cell(job, kw_type, record, platform_stop=(
                                 run.hard_note or stop_reason) if hard_stop else "")
                         return stop_reason
@@ -3001,7 +3077,7 @@ class DiscoveryRunner:
                         # -- and off a vendor-served platform, where no
                         # account of ours does the search.
                         try:
-                            took_slot = (not (job.cancel.is_set() or run.hard_stop)) if vendor else (
+                            took_slot = (not (job.cancel.is_set() or run.hard_stop)) if (vendor or in_chrome) else (
                                 await account_budget.hold(
                                     platform_id, session_item, account_budget.SEARCH,
                                     lambda: job.cancel.is_set() or run.hard_stop,

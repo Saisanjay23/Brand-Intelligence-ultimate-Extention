@@ -95,6 +95,7 @@ from backend.api.sessions import router as sessions_router
 from backend.api.quick import QuickScopeMiddleware
 from backend.api.quick import mirror_router as quick_mirror_router
 from backend.api.quick import router as quick_router
+from backend.api.extension import router as extension_router
 from backend.config.settings import settings
 from backend.database.connection import close as mongo_close
 from backend.database.connection import ping as mongo_ping
@@ -382,6 +383,8 @@ app.include_router(media_router)
 # routes read and write quick_* collections, never a client's.
 app.include_router(quick_router)
 app.include_router(quick_mirror_router)
+# The Brand-Intel Chrome extension's connection (backend/extension/).
+app.include_router(extension_router)
 app.add_middleware(QuickScopeMiddleware)
 
 

@@ -138,6 +138,11 @@ class TwitterSession(Session):
 #         each holding the same user_results.result shape.
 
 SEARCH_QUERY = "SearchTimeline"
+# X's new web client ("x-web", entry-client-*.js) names the same people search
+# `SearchByRawQuery` -- seen live 2026-12-10 on a logged-in search, which sent
+# NO SearchTimeline at all and drew no [data-testid="UserCell"] cells, so both
+# tiers came back empty and every sweep ended `stalled`. Either name is read.
+SEARCH_QUERIES = (SEARCH_QUERY, "SearchByRawQuery")
 USER_QUERIES = ("UserByScreenName", "UserByRestId")
 # X renames these. Confirmed live 2026-08-18: a profile visit now fires
 # `UserOriginalsTimeline` (199KB, 37 tweet nodes) and NOT `UserTweets`, so
@@ -374,6 +379,15 @@ def parse_created(raw: str) -> str:
     strptime format ('Wed Jun 01 12:00:00 +0000 2016' -> '2016-06-01'),
     "" on anything that doesn't match. LINKED TO: `_user_from_result`
     below, for `created_iso`."""
+    if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()):
+        # X's new web client (2026-12): `created_at_ms`, epoch milliseconds
+        try:
+            ms = int(raw)
+            if ms <= 0:
+                return ""
+            return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date().isoformat()
+        except (ValueError, OverflowError, OSError):
+            return ""
     try:
         return datetime.strptime(raw, "%a %b %d %H:%M:%S %z %Y").date().isoformat()
     except (ValueError, TypeError):
@@ -423,7 +437,8 @@ def _user_from_result(res: dict, probe: Any = None) -> Optional[TwitterUser]:
     # newer payloads moved name/handle/created under `core`
     handle = legacy.get("screen_name") or core.get("screen_name") or ""
     name = legacy.get("name") or core.get("name") or ""
-    created = legacy.get("created_at") or core.get("created_at") or ""
+    created = (legacy.get("created_at") or core.get("created_at")
+               or core.get("created_at_ms") or "")
     # Tallied AFTER the fallbacks, so a field that has merely moved from
     # `legacy` to `core` reads as a hit -- the engine handled it, nothing is
     # broken, and waking somebody for a migration already absorbed would be
@@ -613,10 +628,53 @@ def iter_users(blob: Any, probe: Any = None) -> Iterator[TwitterUser]:
         # below is a rename rather than an absent search result -- which is
         # the distinction the whole probe rests on.
         probe_or_null(probe).hit(K_RESULT)
+        if not (res.get("rest_id") or res.get("id_str")) and isinstance(d.get("rest_id"), str):
+            # X's new web client (2026-12) puts rest_id on user_results,
+            # beside `result` rather than inside it
+            res = {**res, "rest_id": d["rest_id"]}
         user = _user_from_result(res, probe)
         if user and user.handle and user.handle.lower() not in seen:
             seen.add(user.handle.lower())
             yield user
+
+
+def _tweet_fields(d: dict) -> Optional[tuple[str, str, str, bool]]:
+    """(tweet id, ISO date, author id, is_repost) for a tweet node in either
+    shape, or None when `d` is not a tweet.
+
+    OLD: `legacy.created_at` text, `legacy.user_id_str`,
+    `legacy.retweeted_status_result`. NEW (X's web client "x-web", seen live
+    2026-12-10): `legacy` keeps only conversation_id_str/entities/lang; the
+    date is `details.created_at_ms` and the author id sits beside the
+    author's `result`. A repost was not seen in that capture, so ANY
+    retweet-named key on the node (or its legacy/details) marks one --
+    erring toward not counting someone else's post as this account's."""
+    legacy = d.get("legacy")
+    if not isinstance(legacy, dict):
+        return None
+    details = d.get("details") if isinstance(d.get("details"), dict) else {}
+    if "created_at" in legacy:
+        if "full_text" not in legacy and "conversation_id_str" not in legacy:
+            return None  # a user object, not a tweet
+        iso = parse_created(legacy["created_at"])
+    elif d.get("__typename") == "Tweet" and details.get("created_at_ms"):
+        iso = parse_created(details["created_at_ms"])
+    else:
+        return None
+    tweet_id = str(legacy.get("id_str") or d.get("rest_id") or "")
+    ures = (d.get("core") or {}).get("user_results") or {}
+    author = str(legacy.get("user_id_str") or ures.get("rest_id")
+                 or (ures.get("result") or {}).get("rest_id") or "")
+    repost = bool(legacy.get("retweeted_status_result")) or any(
+        "retweet" in k.lower() and v for src in (d, legacy, details)
+        for k, v in src.items())
+    return tweet_id, iso, author, repost
+
+
+def _author_handle(d: dict) -> str:
+    core = ((d.get("core") or {}).get("user_results") or {}).get("result") or {}
+    return ((core.get("legacy") or {}).get("screen_name")
+            or (core.get("core") or {}).get("screen_name") or "")
 
 
 def pinned_tweet_ids(blob: Any) -> set[str]:
@@ -642,7 +700,8 @@ def pinned_tweet_ids(blob: Any) -> set[str]:
     """
     ids: set[str] = set()
     for d in iter_dicts(blob):
-        if d.get("type") != "TimelinePinEntry":
+        # `type` (old) or `__typename` (x-web) -- same marker either way
+        if "TimelinePinEntry" not in (d.get("type"), d.get("__typename")):
             continue
         entry = d.get("entry")
         if not isinstance(entry, dict):
@@ -673,28 +732,19 @@ def latest_post(blob: Any, handle: str = "", entity_id: str = "") -> str:
     want_h, want_id = handle.lower(), str(entity_id or "")
     best = ""
     for d in iter_dicts(blob):
-        legacy = d.get("legacy")
-        if not isinstance(legacy, dict) or "created_at" not in legacy:
+        tf = _tweet_fields(d)
+        if tf is None:
             continue
-        if "full_text" not in legacy and "conversation_id_str" not in legacy:
-            continue  # a user object, not a tweet
-        if legacy.get("retweeted_status_result"):
+        tweet_id, iso, author, repost = tf
+        if repost:
             continue
-        tweet_id = str(legacy.get("id_str") or d.get("rest_id") or "")
         if tweet_id and tweet_id in pinned:
             continue
-        author = str(legacy.get("user_id_str") or "")
-        core = ((d.get("core") or {}).get("user_results") or {}).get("result") or {}
-        author_handle = (
-            (core.get("legacy") or {}).get("screen_name")
-            or (core.get("core") or {}).get("screen_name")
-            or ""
-        )
+        author_handle = _author_handle(d)
         if want_id and author and author != want_id:
             continue
         if want_h and author_handle and author_handle.lower() != want_h:
             continue
-        iso = parse_created(legacy["created_at"])
         if iso > best:
             best = iso
     return best
@@ -722,25 +772,19 @@ def latest_repost(blob: Any, handle: str = "", entity_id: str = "") -> str:
     want_h, want_id = handle.lower(), str(entity_id or "")
     best = ""
     for d in iter_dicts(blob):
-        legacy = d.get("legacy")
-        if not isinstance(legacy, dict) or "created_at" not in legacy:
+        tf = _tweet_fields(d)
+        if tf is None:
             continue
-        if not legacy.get("retweeted_status_result"):
+        _tid, iso, author, repost = tf
+        if not repost:
             continue
-        author = str(legacy.get("user_id_str") or "")
-        core = ((d.get("core") or {}).get("user_results") or {}).get("result") or {}
-        author_handle = (
-            (core.get("legacy") or {}).get("screen_name")
-            or (core.get("core") or {}).get("screen_name")
-            or ""
-        )
+        author_handle = _author_handle(d)
         if not (author or author_handle):
             continue
         if want_id and author and author != want_id:
             continue
         if want_h and author_handle and author_handle.lower() != want_h:
             continue
-        iso = parse_created(legacy["created_at"])
         if iso > best:
             best = iso
     return best
@@ -752,6 +796,9 @@ class SearchState:
 
     bottom_cursor: str = ""
     entries: int = 0
+    # X said outright there is nothing below (TimelineTerminateTimeline,
+    # direction Bottom / TopAndBottom) -- the new web client's end marker
+    ended: bool = False
     users: list[TwitterUser] = field(default_factory=list)
 
 
@@ -768,8 +815,12 @@ def search_state(blob: Any, probe: Any = None) -> SearchState:
             d.get("entryType") == "TimelineTimelineCursor"
             or d.get("__typename") == "TimelineTimelineCursor"
         ):
-            if d.get("cursorType") == "Bottom" and isinstance(d.get("value"), str):
+            # `cursorType` (old client) / `cursor_type` (x-web, 2026-12)
+            kind = d.get("cursorType") or d.get("cursor_type")
+            if kind == "Bottom" and isinstance(d.get("value"), str):
                 st.bottom_cursor = d["value"]
+        if d.get("__typename") == "TimelineTerminateTimeline" and "Bottom" in str(d.get("direction", "")):
+            st.ended = True
         if isinstance(d.get("entries"), list):
             st.entries = max(st.entries, len(d["entries"]))
     st.users = list(iter_users(blob, probe))
@@ -780,6 +831,80 @@ def search_state(blob: Any, probe: Any = None) -> SearchState:
         probe.hit(K_ENTRIES)
         (probe.hit if st.bottom_cursor else probe.miss)(K_CURSOR)
     return st
+
+
+# X's new web client (seen live 2026-12-10) renders the FIRST page of a people
+# search into the HTML itself: a serialized Relay store where each query
+# answer is a JS string literal, `value:"{\"data\":{\"search_by_raw_query\"...`.
+# No network call carries that page, so a sweep reading only the network saw
+# nobody and ended `stalled`. Later pages still arrive as SearchByRawQuery.
+_RE_JS_VALUE = re.compile(r'value:"((?:[^"\\]|\\.)*)"')
+SSR_MARKERS = ("search_by_raw_query", "search_timeline")
+
+
+def ssr_blobs(html: str, markers: tuple[str, ...] = ()) -> Iterator[Any]:
+    """Every query answer X's new web client embedded in a server-rendered
+    page, decoded to the JSON the matching GraphQL call would have returned.
+    With `markers`, only answers containing one of them are read."""
+    if 'value:"' not in html:
+        return
+    for m in _RE_JS_VALUE.finditer(html):
+        raw = m.group(1)
+        if markers and not any(k in raw for k in markers):
+            continue
+        # JS escapes JSON lacks: \xNN and \' -- rewrite them so json can read it
+        raw = re.sub(r"(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})", r"\1\\u00\2", raw)
+        raw = re.sub(r"(?<!\\)((?:\\\\)*)\\'", r"\1'", raw)
+        try:
+            inner = json.loads('"' + raw + '"')
+            yield json.loads(inner)
+        except (json.JSONDecodeError, ValueError):
+            continue
+
+
+def ssr_search_blobs(html: str) -> Iterator[Any]:
+    """The search answers embedded in a server-rendered x.com/search page.
+    Only literals naming a search are read, so the signed-in viewer's own
+    profile, which the page also embeds, is never mistaken for a result."""
+    if "search_by_raw_query" not in html:
+        return
+    yield from ssr_blobs(html, SSR_MARKERS)
+
+
+def is_x_document(resp: Any) -> bool:
+    """A top-level x.com / twitter.com page load (not an API call)."""
+    try:
+        rtype = resp.request.resource_type
+    except Exception:
+        return False
+    host = resp.url.split("://", 1)[-1].split("/", 1)[0].lower()
+    return rtype == "document" and host in ("x.com", "twitter.com", "www.x.com")
+
+
+def _is_search_document(resp: Any) -> bool:
+    try:
+        rtype = resp.request.resource_type
+    except Exception:
+        rtype = ""
+    path = resp.url.split("?", 1)[0].rstrip("/")
+    return rtype == "document" and path.endswith(("x.com/search", "twitter.com/search"))
+
+
+def _keep_unparsed_sample(url: str, text: str) -> None:
+    """A search answer that was big but held nobody we could read: keep one
+    copy (logs/x_search_unparsed.json, overwritten each time) so the new
+    shape can be looked at. Never fatal."""
+    try:
+        from backend.config.settings import settings as _settings
+        path = _settings.log_path / "x_search_unparsed.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text[:400_000], encoding="utf-8")
+        from backend.shared.logging import get_logger as _gl
+        _gl("twitter").warning(
+            f"twitter: a {len(text)}-byte search answer ({url.split('?')[0].rsplit('/', 1)[-1]}) "
+            f"held no account we could read -- sample kept at {path}")
+    except Exception:
+        pass
 
 
 def parse_lines(text: str) -> Iterator[Any]:
@@ -870,7 +995,10 @@ async def _x_session_blocked(page, *, have_results: bool) -> str:
         path = ""
     if "/account/access" in path:
         return "checkpoint"
-    if "/login" in path or path.startswith("/i/flow/"):
+    # X's newer login door (seen live 2026-12-10, logged out):
+    #   /i/jf/onboarding/web?redirect_after_login=...&mode=login
+    # Missing it filed a logged-out session as `stalled`, never as a login.
+    if "/login" in path or path.startswith("/i/flow/") or path.startswith("/i/jf/onboarding"):
         return "login"
     # The page's OWN interface, with the people it is showing cut out: a
     # bio or a post that says "Confirm your booking" is a result, not X
@@ -1046,6 +1174,8 @@ class Discovery:
         # still being checked), and a flag set only inside the loop missed it
         # and called a finished search "stalled".
         empty_answer_seen = False
+        # X's own "nothing below this" marker (SearchState.ended)
+        x_said_end = False
         arrived = asyncio.Event()
         # Set when X pushed back on a search response: a throttle (429, code
         # 88), a challenge (code 326 locked / 226 "looks automated") or a
@@ -1124,9 +1254,12 @@ class Discovery:
             cursor, which X carries in the response BODY rather than a
             header -- so the only way to page is to read it back out of
             what arrived."""
-            nonlocal cursor, rate_limited, empty_answer_seen, pushback
+            nonlocal cursor, rate_limited, empty_answer_seen, pushback, x_said_end
             try:
-                if SEARCH_QUERY not in resp.url:
+                if _is_search_document(resp):
+                    await _on_search_document(resp)
+                    return
+                if not any(q in resp.url for q in SEARCH_QUERIES):
                     return
                 # Check HTTP 429 Too Many Requests
                 status = getattr(resp, "status", 200)
@@ -1149,6 +1282,7 @@ class Discovery:
             ids_before = len(by_id)
             for blob in parse_lines(text):
                 st = search_state(blob, probe)
+                x_said_end = x_said_end or getattr(st, "ended", False)
                 users_in_payload += len(st.users)
                 for u in st.users:
                     # setdefault, never assignment: the first sighting of a
@@ -1178,6 +1312,36 @@ class Discovery:
                     pushback = (sig, status)
                 rate_limited = True
                 arrived.set()
+                return
+            if users_in_payload == 0 and out.pages == 0 and len(text) > 2000:
+                _keep_unparsed_sample(resp.url, text)
+            empty_answer_seen = len(by_id) == ids_before
+            out.pages += 1
+            arrived.set()
+
+        async def _on_search_document(resp) -> None:
+            """The first page, server-rendered into the search page HTML
+            (see ssr_search_blobs). Not run through x_error_text: an HTML
+            page is not X's error answer, and a pushback arrives on the API
+            calls, which on_response reads as before."""
+            nonlocal cursor, empty_answer_seen, x_said_end
+            if getattr(resp, "status", 200) != 200:
+                return
+            try:
+                text = await resp.text()
+            except Exception:
+                return
+            found_any = False
+            ids_before = len(by_id)
+            for blob in ssr_search_blobs(text):
+                found_any = True
+                st = search_state(blob, probe)
+                x_said_end = x_said_end or getattr(st, "ended", False)
+                for u in st.users:
+                    by_id.setdefault(u.entity_id or u.handle, u)
+                if st.bottom_cursor:
+                    cursor = st.bottom_cursor
+            if not found_any:
                 return
             empty_answer_seen = len(by_id) == ids_before
             out.pages += 1
@@ -1355,7 +1519,9 @@ class Discovery:
                         break
 
                     # the same bottom cursor twice with no new users is the end
-                    if empty_answer_seen and cursor and cursor == last_cursor and stalls >= 2:
+                    if (empty_answer_seen and cursor and cursor == last_cursor and stalls >= 2) or (
+                        x_said_end and stalls >= 1
+                    ):
                         if not by_id and not await _x_says_no_results(page):
                             # NOTHING FOUND, AND X NEVER SAID SO. A genuinely
                             # empty search renders "No results for ..."; a

@@ -15,6 +15,7 @@ import json
 import random
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from typing import Any, Iterator, Optional
 
 from backend.config.settings import settings
@@ -1277,6 +1278,23 @@ def _is_page_profile(h: Harvest) -> bool:
 # report fields is read_* above; holding and scoping the payloads is Harvest.
 
 
+# Entities that carry a facebook.com/.../<slug> url without being the profile.
+_NOT_A_PROFILE_TYPES = frozenset({"Hashtag", "Group", "Event", "Story", "Photo",
+                                  "Video", "Album", "Post", "Comment"})
+
+
+def _is_profile_root(url: str, slug: str) -> bool:
+    """`url` IS the profile at `slug` -- facebook.com/<slug>, nothing between
+    the host and the slug -- not merely a url that ends in it
+    (facebook.com/hashtag/<slug>, /groups/<slug>, /events/<slug>)."""
+    try:
+        path = urlparse(url.strip()).path
+    except ValueError:
+        return False
+    segs = [x for x in path.lower().split("/") if x]
+    return segs == [slug]
+
+
 class Scraper:
     """One logged-in browser session, driven over a list of profiles.
 
@@ -1608,11 +1626,17 @@ class Scraper:
                 i = d.get("id")
                 if not (isinstance(i, str) and i.isdigit()):
                     continue
+                # A HASHTAG IS NOT THE PAGE. A brand's posts tag its own name,
+                # and the hashtag entity's url, facebook.com/hashtag/<slug>,
+                # also ends in "/<slug>" -- so facebook.com/cyfirma resolved
+                # to the #cyfirma hashtag's id whenever that entity came
+                # first, and every field was read off the wrong object
+                # (name "Hashtag", no counts). Seen live 2026-12-10.
+                if d.get("__typename") in _NOT_A_PROFILE_TYPES:
+                    continue
                 for k in ("url", "profile_url"):
                     v = d.get(k)
-                    if isinstance(v, str) and v.lower().rstrip("/").endswith(
-                        "/" + slug
-                    ):
+                    if isinstance(v, str) and _is_profile_root(v, slug):
                         return i
                 for k in ("vanity", "userVanity", "username"):
                     v = d.get(k)

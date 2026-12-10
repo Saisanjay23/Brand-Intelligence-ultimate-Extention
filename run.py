@@ -402,7 +402,8 @@ def main() -> None:
         help="restart the API when code changes "
              "(WINDOWS: breaks all browser scraping -- see the warning it prints)",
     )
-    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
+    # extension copy: 8001, so it can run beside the main tool on 8000
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8001)))
     a = ap.parse_args()
 
     if a.setup:

@@ -37,3 +37,6 @@ frontend/test_clip.ts
 .clude/
 .ruff_cache/
 session/tiktok-profile/
+
+# Brand-Intel Chrome extension pairing secret (backend/extension/token.py)
+session/extension_token.txt
