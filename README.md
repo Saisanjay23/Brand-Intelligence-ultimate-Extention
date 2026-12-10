@@ -149,8 +149,8 @@ To inspect authenticated search pages and profile telemetry without triggering p
 
 ```bash
 # Clone the repository
-git clone https://github.com/Saisanjay23/Brand-Intelligence-ultimate.git
-cd Brand-Intelligence-ultimate
+git clone https://github.com/Saisanjay23/Brand-Intelligence-ultimate-Extention.git
+cd Brand-Intelligence-ultimate-Extention
 
 # Verify system prerequisites (Python, packages, Mongo, resources, Chrome, session folder, UI build).
 # Safe to run first, before anything is installed: it says what is missing instead of failing.

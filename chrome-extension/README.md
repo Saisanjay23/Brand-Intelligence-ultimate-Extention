@@ -220,3 +220,20 @@ Learned from how the Claude and ChatGPT browser extensions drive Chrome
   automatically; a crashed page fails at once; taking control of a tab times
   out after 10 s; a Chrome that stops pinging for 75 s gets no more work.
 * `Runtime.enable` (the classic automation tell) is never called.
+
+## Setting it up on another person's computer
+
+Each person runs their OWN copy of the tool; the extension only talks to
+the tool on the same computer (127.0.0.1).
+
+1. Get the code: `git clone https://github.com/Saisanjay23/Brand-Intelligence-ultimate-Extention.git`
+2. `python run.py --check`, then `python run.py --setup` (installs everything, builds the dashboard).
+3. Copy `backend/.env.example` to `backend/.env`. Set `MONGO_URI` to their
+   database, and uncomment the three Chrome-extension lines at the bottom.
+4. `python run.py` -- the dashboard is on http://127.0.0.1:8001.
+5. `python -m backend.extension.token` prints their pairing token (each
+   computer has its own).
+6. In each Chrome profile they will use: `chrome://extensions` → Developer
+   mode → Load unpacked → the `chrome-extension` folder; paste the token,
+   give the profile a name, Save and connect.
+7. Log each profile into its own accounts (never the same account in two).
