@@ -24,6 +24,15 @@ const VERSION = chrome.runtime.getManifest().version;
 const FORWARD_TYPES = new Set(["Document", "XHR", "Fetch", "Other"]);
 const MAX_POST_DATA = 20000;
 const PING_MS = 20000; // keeps the service worker alive while connected
+const ATTACH_TIMEOUT_MS = 10000;
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 let ws = null;          // the authenticated socket, once "welcome" arrives
 let pending = null;     // a socket still saying hello
@@ -57,8 +66,15 @@ async function setStatus(state, detail) {
 }
 
 async function readSettings() {
-  const { backendUrl, token } = await chrome.storage.local.get(["backendUrl", "token"]);
-  return { url: (backendUrl || DEFAULT_BACKEND).trim(), token: (token || "").trim() };
+  let { backendUrl, token, name } = await chrome.storage.local.get(["backendUrl", "token", "name"]);
+  // A NAME PER CHROME PROFILE. Several profiles can connect at once, one
+  // worker each; a profile that was never given a name gets a random one
+  // once, so two of them can never collide and replace each other.
+  if (!(name || "").trim()) {
+    name = "Chrome-" + Math.random().toString(36).slice(2, 6);
+    await chrome.storage.local.set({ name });
+  }
+  return { url: (backendUrl || DEFAULT_BACKEND).trim(), token: (token || "").trim(), name: name.trim() };
 }
 
 // -------------------------------------------------------------- connection
@@ -96,7 +112,7 @@ function retryLater() {
 async function connect() {
   if (ws || pending || probing) return;
   clearTimeout(retryTimer);
-  const { url, token } = await readSettings();
+  const { url, token, name } = await readSettings();
   if (!token) {
     await setStatus("refused", "No pairing token yet. Open this extension's options and paste it.");
     return;
@@ -119,7 +135,7 @@ async function connect() {
   }
   pending = sock;
   sock.onopen = () => {
-    sock.send(JSON.stringify({ type: "hello", token, version: VERSION, userAgent: navigator.userAgent }));
+    sock.send(JSON.stringify({ type: "hello", token, name, version: VERSION, userAgent: navigator.userAgent }));
   };
   sock.onmessage = (ev) => onMessage(sock, ev.data);
   sock.onerror = () => {};
@@ -164,7 +180,7 @@ async function onMessage(sock, raw) {
     retryMs = 2000;
     clearInterval(pingTimer);
     pingTimer = setInterval(() => emit({ event: "ping" }), PING_MS);
-    await setStatus("on", `Connected. Platforms using this Chrome: ${(msg.platforms || []).join(", ") || "none"}.`);
+    await setStatus("on", `Connected as "${msg.name || "?"}". Platforms using this Chrome: ${(msg.platforms || []).join(", ") || "none"}.`);
     return;
   }
   if (msg.type === "refused") {
@@ -223,8 +239,11 @@ async function newTab() {
   tabs.set(tabId, t);
   await rememberWindows();
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
+    await withTimeout(chrome.debugger.attach({ tabId }, "1.3"), ATTACH_TIMEOUT_MS,
+      "Chrome did not hand over the tab in time (DevTools open on it, or the page crashed)");
     await cdp(tabId, "Page.enable");
+    // Know at once when the page's renderer dies ("Aw, Snap!"), instead of
+    // waiting out a timeout. Inspector events need no enable call.
     await cdp(tabId, "Network.enable", { maxTotalBufferSize: 100000000, maxResourceBufferSize: 25000000 });
     // The worker window is usually not focused; without this the page would
     // see document.hasFocus() === false the whole time.
@@ -420,6 +439,20 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (t.nav && t.nav.committed) finishNav(t, {});
       return;
     }
+    case "Page.javascriptDialogOpening": {
+      // Leaving a page ("Leave site?") is allowed; anything else is dismissed,
+      // as a person clicks it away. Reported, so the backend knows it happened.
+      const accept = params.type === "beforeunload" || params.type === "alert";
+      cdp(source.tabId, "Page.handleJavaScriptDialog", { accept }).catch(() => {});
+      emit({ event: "dialog", tabId: t.tabId, kind: params.type, message: String(params.message || "").slice(0, 300) });
+      return;
+    }
+    case "Inspector.targetCrashed": {
+      finishNav(t, null, new Error("the page crashed in Chrome (\"Aw, Snap!\")"));
+      emit({ event: "closed", tabId: t.tabId, reason: "the page crashed in Chrome" });
+      closeTab(t.tabId, "the page crashed");
+      return;
+    }
     default:
   }
 });
@@ -588,11 +621,19 @@ async function handle(msg) {
       tabState(msg.tabId);
       return cdp(msg.tabId, "Network.getResponseBody", { requestId: msg.requestId });
     case "mouse": {
-      tabState(msg.tabId);
-      const p = { type: msg.type, x: msg.x || 0, y: msg.y || 0 };
-      if (msg.type === "mouseWheel") Object.assign(p, { deltaX: msg.deltaX || 0, deltaY: msg.deltaY || 0 });
-      if (msg.type === "mousePressed" || msg.type === "mouseReleased") {
-        Object.assign(p, { button: msg.button || "left", clickCount: msg.clickCount || 1 });
+      const t = tabState(msg.tabId);
+      const p = { type: msg.type, x: msg.x || 0, y: msg.y || 0, pointerType: "mouse" };
+      const BIT = { left: 1, right: 2, middle: 4 };
+      if (msg.type === "mousePressed") {
+        t.buttons = (t.buttons || 0) | (BIT[msg.button || "left"] || 1);
+        Object.assign(p, { button: msg.button || "left", clickCount: msg.clickCount || 1, buttons: t.buttons, force: 0.5 });
+      } else if (msg.type === "mouseReleased") {
+        t.buttons = (t.buttons || 0) & ~(BIT[msg.button || "left"] || 1);
+        Object.assign(p, { button: msg.button || "left", clickCount: msg.clickCount || 1, buttons: t.buttons, force: 0 });
+      } else if (msg.type === "mouseWheel") {
+        Object.assign(p, { deltaX: msg.deltaX || 0, deltaY: msg.deltaY || 0, buttons: t.buttons || 0 });
+      } else {
+        Object.assign(p, { button: t.buttons ? "left" : "none", buttons: t.buttons || 0, force: t.buttons ? 0.5 : 0 });
       }
       await cdp(msg.tabId, "Input.dispatchMouseEvent", p);
       return {};

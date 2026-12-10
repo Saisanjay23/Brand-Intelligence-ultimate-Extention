@@ -42,6 +42,7 @@ from pymongo.errors import PyMongoError
 from backend.config.settings import settings
 from backend.extension.bridge import bridge as extension_bridge
 from backend.extension.bridge import uses_extension
+from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
 from backend.extension.session import ExtensionSession
 from backend.database import storage_scope
 from backend.database.repositories import coverage_repository as coverage_db
@@ -350,12 +351,25 @@ def _discovery_vendor(platform_id: str) -> str:
 _EXTENSION_FATAL_STOPS = frozenset({"login", "checkpoint", "rate_limited"})
 
 
-def _extension_item() -> dict:
-    """The stand-in the one extension worker gets in place of a claimed
-    session: NO id (the pool is not involved -- the login lives in the
-    analyst's Chrome) and `extension` set so `_keyword_worker` drives that
-    Chrome instead of launching a browser."""
-    return {"id": "", "identifier": "your Chrome (extension)", "extension": True}
+def _extension_item(chrome: str = "", peers: Optional[dict] = None) -> dict:
+    """The stand-in an extension worker gets in place of a claimed session:
+    NO id (the pool is not involved -- the login lives in that Chrome) and
+    `extension` set so `_keyword_worker` drives that Chrome instead of
+    launching a browser. One per connected Chrome profile (`chrome` names
+    it); `peers` is shared by all of them -- see `_chrome_hand_over`."""
+    label = f"your Chrome {chrome!r} (extension)" if chrome else "your Chrome (extension)"
+    return {"id": "", "identifier": label, "extension": True, "chrome": chrome,
+            "peers": peers if peers is not None else {"alive": 1}}
+
+
+def _chrome_items(peers: Optional[dict] = None) -> list[dict]:
+    """One worker item per connected Chrome that has not been stopped in
+    this run, all sharing `peers` (pass the same dict every round: a Chrome
+    marked out there is never handed work again)."""
+    peers = {} if peers is None else peers
+    chromes = [c for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    peers["alive"] = len(chromes)
+    return [_extension_item(c.name, peers) for c in chromes]
 
 
 def _vendor_item(vendor: str) -> dict:
@@ -1969,17 +1983,38 @@ class DiscoveryRunner:
         # One round: there is no second identity to fail over to.
         vendor = _discovery_vendor(platform_id)
         in_chrome = uses_extension(platform_id)
-        max_rounds = 1 if (vendor or in_chrome) else await _claim_rounds_for(platform_id)
+        # SEVERAL CHROMES HAND OVER LIKE POOLED ACCOUNTS. A keyword a stopped
+        # Chrome gives back is picked up by a Chrome still working -- or, if
+        # they have all finished, by a fresh round on the ones never stopped
+        # (measured live 2026-12-10: the other Chrome had already finished,
+        # and the handed-back keyword was left owed). One round per Chrome is
+        # the most it can take; a Chrome marked out in `chrome_peers` never
+        # gets work again in this run.
+        chrome_peers: dict = {}
+        if vendor:
+            max_rounds = 1
+        elif in_chrome:
+            max_rounds = max(1, len(extension_bridge.chromes()))
+        else:
+            max_rounds = await _claim_rounds_for(platform_id)
 
         try:
             while rounds < max_rounds and run.queue and not job.cancel.is_set() and not run.hard_stop:
                 rounds += 1
                 try:
                     if in_chrome:
-                        plat_obj, claimed = registry.get(platform_id), [_extension_item()]
+                        plat_obj, claimed = registry.get(platform_id), _chrome_items(chrome_peers)
+                        if not claimed and rounds > 1:
+                            break
+                        if not claimed:
+                            raise RuntimeError(
+                                "set to run in your Chrome, but no Chrome with the "
+                                "Brand-Intel extension is connected -- open Chrome and "
+                                "check the extension shows ON")
+                        names = ", ".join(repr(i["chrome"]) for i in claimed)
                         log.info(
-                            f"[{platform_id}] searching in your Chrome through the "
-                            f"Brand-Intel extension -- no pooled account claimed")
+                            f"[{platform_id}] searching in {len(claimed)} Chrome(s) through "
+                            f"the Brand-Intel extension ({names}) -- no pooled account claimed")
                     elif vendor:
                         plat_obj, claimed = registry.get(platform_id), [_vendor_item(vendor)]
                         log.info(
@@ -2446,8 +2481,16 @@ class DiscoveryRunner:
                         # The analyst's Chrome, through the extension. start()
                         # refuses loudly when the extension is gone or the
                         # Chrome is logged out of this platform.
-                        session = ExtensionSession(options, platform_id)
-                        await session.start()
+                        session = ExtensionSession(
+                            options, platform_id,
+                            bridge=extension_bridge.get(str(session_item.get("chrome") or "")))
+                        try:
+                            await session.start()
+                        except BaseException:
+                            # This Chrome cannot work (logged out, gone): the
+                            # others carry the queue without it.
+                            _chrome_hand_over(session_item)
+                            raise
                         make_discoverer = lambda o, _s=session: plat_obj.discoverer()(o, _s.ctx)
                         discoverer = make_discoverer(options)
                     elif vendor:
@@ -2709,12 +2752,22 @@ class DiscoveryRunner:
                             # A vendor-served sweep has no session to blame
                             # (and nothing to hand the keyword to), so its
                             # exception is the keyword's last word, below.
+                            if (in_chrome and (chrome_reason := classify_failure(e))
+                                    and not job.cancel.is_set()
+                                    and _chrome_hand_over(session_item)):
+                                # THIS CHROME'S LOGIN WAS REFUSED, ANOTHER
+                                # CHROME IS STILL WORKING: the keyword goes
+                                # back on the queue for it, exactly as a
+                                # pooled account hands over.
+                                prog.note = f"{label}: {chrome_reason} mid-sweep"
+                                fatal_kind[0] = "session"
+                                return chrome_reason
                             if (in_chrome and classify_failure(e)
                                     and not job.cancel.is_set()):
-                                # THE ONE LOGIN WAS REFUSED. No replacement
-                                # account exists, so the platform stops and
-                                # the rest is recorded owed (fatal "hard");
-                                # this keyword is recorded broken just below.
+                                # THE LAST LOGIN WAS REFUSED. No other Chrome
+                                # is left, so the platform stops and the rest
+                                # is recorded owed (fatal "hard"); this
+                                # keyword is recorded broken just below.
                                 fatal_kind[0] = "hard"
                                 run.hard_note = (
                                     f"stopped early in your Chrome: {type(e).__name__}: {e}"
@@ -2960,6 +3013,17 @@ class DiscoveryRunner:
                                 if not session_reason and sweep_stopped in _PUSHBACK_STOPS:
                                     session_reason = classify_failure(sweep_stopped)
                             if (in_chrome and sweep_stopped in _EXTENSION_FATAL_STOPS
+                                    and not job.cancel.is_set()
+                                    and _chrome_hand_over(session_item)):
+                                # ANOTHER CHROME IS STILL WORKING: hand this
+                                # keyword over (see the session path below).
+                                fatal_kind[0] = "session"
+                                stop_reason = sweep_stopped
+                                stats.setdefault("session_stops", []).append((
+                                    sweep_stopped, sweep_complete,
+                                    str(getattr(sweep, "error", "") or "")))
+                                resolved.discard(tab)
+                            elif (in_chrome and sweep_stopped in _EXTENSION_FATAL_STOPS
                                     and not job.cancel.is_set()):
                                 # YOUR CHROME WAS TOLD NO (logged out, a
                                 # challenge, or a rate limit). Every keyword

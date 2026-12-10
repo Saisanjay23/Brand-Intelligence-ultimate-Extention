@@ -76,6 +76,7 @@ from backend.shared.resilience import classify_failure
 from backend.shared.tasks import spawn
 from backend.stealth import levels as stealth_levels
 from backend.extension.bridge import bridge as extension_bridge, uses_extension
+from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
 
 log = get_logger("analysis.runner")
 
@@ -269,23 +270,38 @@ _MIN_STEP_TIMEOUT_S = 120.0
 # own Chrome through the Brand-Intel extension (backend/extension/), with that
 # Chrome's login -- no pooled account is claimed and no cookie is copied. One
 # worker, because there is one Chrome login. Mirrors discovery/runner.py.
-def _extension_item() -> dict:
-    """The stand-in the one extension worker gets in place of a claimed
-    session: NO id, so no pool call has anything to act on, and `extension`
-    set so `_platform_worker` drives the analyst's Chrome."""
-    return {"id": "", "identifier": "your Chrome (extension)", "extension": True}
+def _extension_item(chrome: str = "", peers: Optional[dict] = None) -> dict:
+    """The stand-in an extension worker gets in place of a claimed session:
+    NO id, so no pool call has anything to act on, and `extension` set so
+    `_platform_worker` drives that Chrome. One per connected Chrome profile;
+    `peers` is shared by them all (see backend/extension/bridge.py::
+    chrome_hand_over)."""
+    label = f"your Chrome {chrome!r} (extension)" if chrome else "your Chrome (extension)"
+    return {"id": "", "identifier": label, "extension": True, "chrome": chrome,
+            "peers": peers if peers is not None else {"alive": 1}}
 
 
-def _chrome_budget_item(platform_id: str) -> dict:
-    """What account_budget counts the analyst's Chrome under. One login per
-    platform in that Chrome -- and Instagram and Threads are ONE Meta login
-    there (Threads signs in with the Instagram account), so they share one
-    count, as two pooled sessions with the same ds_user_id do
-    (shared/meta_account.py). Never handed to the pool."""
-    key = ("meta:chrome-extension" if meta_account.is_meta(platform_id)
-           else f"{platform_id}:chrome-extension")
-    return {"id": "chrome-extension", "identifier": "your Chrome (extension)",
-            "budget_key": key}
+def _chrome_items(peers: Optional[dict] = None) -> list[dict]:
+    """One worker item per connected Chrome that has not been stopped in
+    this run, all sharing `peers` (pass the same dict every round: a Chrome
+    marked out there is never handed work again)."""
+    peers = {} if peers is None else peers
+    chromes = [c for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    peers["alive"] = len(chromes)
+    return [_extension_item(c.name, peers) for c in chromes]
+
+
+def _chrome_budget_item(platform_id: str, chrome: str = "") -> dict:
+    """What account_budget counts a Chrome under. One login per platform in
+    each Chrome profile, so each profile has its OWN count -- and within a
+    profile Instagram and Threads are ONE Meta login (Threads signs in with
+    the Instagram account), so they share one, as two pooled sessions with
+    the same ds_user_id do (shared/meta_account.py). Never handed to the pool."""
+    base = ("meta:chrome-extension" if meta_account.is_meta(platform_id)
+            else f"{platform_id}:chrome-extension")
+    key = f"{base}:{chrome}" if chrome else base
+    label = f"your Chrome {chrome!r} (extension)" if chrome else "your Chrome (extension)"
+    return {"id": "chrome-extension", "identifier": label, "budget_key": key}
 
 
 def _extension_not_connected(platform_id: str) -> str:
@@ -1404,6 +1420,9 @@ class AnalysisRunner:
         worker_error = ""
         session_died = False
         rounds = 0
+        # Shared by every round, so a Chrome stopped in one round is not
+        # handed work again in the next (see _chrome_items).
+        chrome_peers: dict = {}
 
         while (rounds < _MAX_CLAIM_ROUNDS and run.queue and not job.cancel.is_set()
                and not run.hard_stop):
@@ -1413,9 +1432,15 @@ class AnalysisRunner:
                     run.hard_stop = _extension_not_connected(platform_id)
                     log.error(f"[{platform_id}] {run.hard_stop}")
                     break
-                plat, claimed = registry.get(platform_id), [_extension_item()]
-                log.info(f"[{platform_id}] analysing in your Chrome through the "
-                         "Brand-Intel extension -- no pooled account claimed")
+                plat, claimed = registry.get(platform_id), _chrome_items(chrome_peers)
+                if not claimed and rounds > 1:
+                    break          # every Chrome was stopped; the rest is named below
+                if not claimed:
+                    run.hard_stop = _extension_not_connected(platform_id)
+                    break
+                names = ", ".join(repr(i["chrome"]) for i in claimed)
+                log.info(f"[{platform_id}] analysing in {len(claimed)} Chrome(s) through the "
+                         f"Brand-Intel extension ({names}) -- no pooled account claimed")
             else:
                 try:
                     plat, claimed = await self._claim_sessions(platform_id, want)
@@ -1448,6 +1473,8 @@ class AnalysisRunner:
                 return_exceptions=True,
             )
             progress["workers"] = 0
+            every_chrome_failed = uses_extension(platform_id) and all(
+                isinstance(r, BaseException) for r in results)
             for result in results:
                 if isinstance(result, BaseException):
                     # A worker's SETUP failed (its own session was unusable),
@@ -1457,10 +1484,12 @@ class AnalysisRunner:
                     worker_error = f"{type(result).__name__}: {result}"
                     log.error(
                         f"analysis job {job.id}: {platform_id} worker failed -- {worker_error}")
-                    if uses_extension(platform_id):
-                        # The Chrome could not be used at all (extension gone,
-                        # or that Chrome logged out). No other login exists,
-                        # so say so on every URL instead of retrying it.
+                    if every_chrome_failed:
+                        # No Chrome could be used at all (extension gone, or
+                        # each one logged out). No other login exists, so say
+                        # so on every URL instead of retrying it. (One Chrome
+                        # failing while another worked is that other one's
+                        # queue to finish.)
                         run.hard_stop = f"not analysed -- {result}"
                 elif result:
                     session_died = True
@@ -1865,7 +1894,9 @@ class AnalysisRunner:
                         # for the analyst's Chrome (start() refuses when the
                         # extension is gone or that Chrome is logged out).
                         from backend.extension.session import ExtensionSession
-                        scraper.session = ExtensionSession(run.options, platform_id)
+                        scraper.session = ExtensionSession(
+                            run.options, platform_id,
+                            bridge=extension_bridge.get(str(session_item.get("chrome") or "")))
                     elif session_item.get("anonymous"):
                         scraper = plat.scraper()(
                             run.options, [], anonymous=True,
@@ -1878,7 +1909,14 @@ class AnalysisRunner:
                     inner = getattr(scraper, "session", None)
                     if inner is not None and not in_chrome:
                         inner.on_cookies = sessions_engine.cookie_saver(platform_id, session_id)
-                    await _bounded(scraper.start(), f"{platform_id} browser start")
+                    try:
+                        await _bounded(scraper.start(), f"{platform_id} browser start")
+                    except BaseException:
+                        if in_chrome:
+                            # This Chrome cannot work (logged out, gone): the
+                            # other Chromes carry the queue without it.
+                            _chrome_hand_over(session_item)
+                        raise
                     # Logged out when the browser opened? No request needed --
                     # see sessions_engine.missing_login_cookies. Anonymous runs
                     # have no login to lose.
@@ -1969,7 +2007,8 @@ class AnalysisRunner:
                                 # own -- it is that person's real account.
                                 ok = await account_budget.hold(
                                     platform_id,
-                                    _chrome_budget_item(platform_id) if in_chrome else session_item,
+                                    (_chrome_budget_item(platform_id, str(session_item.get("chrome") or ""))
+                                     if in_chrome else session_item),
                                     account_budget.PROFILE,
                                     lambda: job.cancel.is_set() or bool(run.hard_stop),
                                     log=log, label=label)
@@ -1979,8 +2018,14 @@ class AnalysisRunner:
                             if not ok:
                                 break
                             took += 1
+                        if daily_spent and not took and in_chrome and _chrome_hand_over(session_item):
+                            # THIS CHROME IS DONE FOR THE DAY; another one is
+                            # still working and takes the queue.
+                            run.last_session_failure = f"{label}: {daily_spent}"
+                            log.warning(f"{label}: {daily_spent} -- the other Chrome(s) carry on")
+                            break
                         if daily_spent and not took and in_chrome:
-                            # No other account to hand over to: stop, and the
+                            # No other Chrome to hand over to: stop, and the
                             # URLs left are reported owed with this reason.
                             run.hard_stop = (f"not analysed -- your Chrome's "
                                              f"{registry.display_name(platform_id)} account "
@@ -2021,8 +2066,12 @@ class AnalysisRunner:
                                     run.last_session_failure = (
                                         f"{label}: {it.comments or it.error}")
                                     self._requeue(job, run, it, label)
-                            if in_chrome:
-                                # ONE LOGIN, NO FAILOVER. Another round would
+                            if in_chrome and _chrome_hand_over(session_item):
+                                # Another Chrome is still working: the URLs
+                                # just requeued are its to finish.
+                                log.warning(f"{label}: stopped -- the other Chrome(s) carry on")
+                            elif in_chrome:
+                                # THE LAST LOGIN, NO FAILOVER. Another round would
                                 # walk the same Chrome into the same wall, so
                                 # the platform stops here and every URL left
                                 # is reported owed with this reason.

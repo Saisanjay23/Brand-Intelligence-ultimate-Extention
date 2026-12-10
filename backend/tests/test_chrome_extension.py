@@ -197,13 +197,18 @@ class TestXDiscoveryRunsOnTheExtension:
         ])
         await ext.connect()
 
-        sweep = await XD.Discovery(_opts(), ExtensionContext("twitter", b)).sweep("acme")
+        ctx = ExtensionContext("twitter", b)
+        sweep = await XD.Discovery(_opts(), ctx).sweep("acme")
 
         assert [u.handle for u in sweep.users] == ["acme_one", "acme_two", "acme_three"]
         assert sweep.stopped == "exhausted" and sweep.complete is True
         assert sweep.source == "graphql" and len(sweep.hits) == 3
-        # it searched the People tab for the keyword, and closed its tab
+        # it searched the People tab for the keyword; the tab is KEPT for the
+        # next page (a person browses on in the same tab) and closed only
+        # when the run is over
         assert ext.gotos[0]["url"] == XD.SEARCH_URL.format(q="acme")
+        assert ext.closed_tabs == []
+        await ctx.close()
         assert ext.closed_tabs == [11]
         # every script ran through the isolated-world wrapper
         assert ext.expressions and all(e.startswith("(async () =>") for e in ext.expressions)

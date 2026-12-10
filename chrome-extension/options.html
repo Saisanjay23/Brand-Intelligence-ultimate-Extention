@@ -23,6 +23,10 @@
 
   <div id="status">Checking…</div>
 
+  <label for="name">This Chrome's name</label>
+  <input id="name" type="text" spellcheck="false" maxlength="40" placeholder="Profile A">
+  <div class="hint">One name per Chrome profile (for example the fake accounts it holds). With several profiles connected, the tool splits keywords and profiles across them. Each must have a different name.</div>
+
   <label for="token">Pairing token</label>
   <input id="token" type="password" autocomplete="off" spellcheck="false">
   <div class="hint">Get it by running <code>python -m backend.extension.token</code> in the tool's folder.</div>

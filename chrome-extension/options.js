@@ -1,8 +1,9 @@
 const $ = (id) => document.getElementById(id);
 
 async function load() {
-  const { backendUrl, token } = await chrome.storage.local.get(["backendUrl", "token"]);
+  const { backendUrl, token, name } = await chrome.storage.local.get(["backendUrl", "token", "name"]);
   $("url").value = backendUrl || "";
+  $("name").value = name || "";
   $("token").value = token || "";
   await showStatus();
 }
@@ -17,7 +18,9 @@ async function showStatus() {
 }
 
 $("save").addEventListener("click", async () => {
-  await chrome.storage.local.set({ backendUrl: $("url").value.trim(), token: $("token").value.trim() });
+  await chrome.storage.local.set({
+    backendUrl: $("url").value.trim(), token: $("token").value.trim(), name: $("name").value.trim(),
+  });
   await chrome.runtime.sendMessage({ type: "reconnect" });
   $("status").textContent = "Connecting…";
   setTimeout(showStatus, 1500);

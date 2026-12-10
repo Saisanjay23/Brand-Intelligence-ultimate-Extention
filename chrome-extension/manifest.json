@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Brand-Intel Browser Link",
-  "version": "0.2.3",
+  "version": "0.4.0",
   "description": "Runs Brand Intelligence discovery in this Chrome, using its own logins. Talks only to the Brand Intelligence backend on this computer.",
   "minimum_chrome_version": "116",
   "permissions": [

@@ -30,10 +30,13 @@ import asyncio
 import base64
 import contextvars
 import json
+import math
+import random
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from backend.shared.logging import get_logger
 from backend.extension.bridge import Bridge, ExtensionError, ExtensionTimeout, bridge as default_bridge
 
 _NO_ARG = object()
@@ -57,6 +60,8 @@ _WAIT_UNTIL = {
     # closest honest stand-in (engines here never rely on idle).
     "networkidle": "load",
 }
+
+log = get_logger("extension")
 
 
 def _expression(source: str, arg: Any = _NO_ARG) -> str:
@@ -222,42 +227,133 @@ class Locator:
                                      delay=40)
 
 
+# ---------------------------------------------------------------- human input
+#
+# WHAT A SITE'S OWN SCRIPTS SEE of the mouse and keyboard: every mousemove,
+# its coordinates and timing, every wheel event and its delta, every key and
+# the gap before it. Meta and X record these. The input below is shaped like
+# a person's, because the unshaped version was not:
+#   * the cursor started at (0,0) and teleported in straight lines, and every
+#     wheel event fired at the top-left corner, over nothing;
+#   * a scroll was ONE wheel event of 700-1100 px -- a real wheel sends
+#     ~100 px notches, in flicks, with pauses between them;
+#   * keys went in with no gap at all.
+
+_NOTCH = 100          # px per wheel notch (Chrome on Windows at 100% scale)
+
+
+def _bezier(t: float, p0: float, p1: float, p2: float, p3: float) -> float:
+    u = 1 - t
+    return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3
+
+
 class Mouse:
+    """Playwright's `page.mouse`, moving like a hand: curved paths that ease
+    in and out, wheel scrolling in notches, clicks with a real hold. The
+    cursor's position belongs to the TAB and survives page changes in it
+    (see ExtensionContext's tab reuse), as a real cursor does."""
+
     def __init__(self, page: "ExtensionPage") -> None:
         self._page = page
-        self.x = 0.0
-        self.y = 0.0
+        self.x: Optional[float] = None
+        self.y: Optional[float] = None
+
+    def _size(self) -> tuple[float, float]:
+        vp = getattr(self._page, "viewport_size", None) or {}
+        return float(vp.get("width") or 1260), float(vp.get("height") or 780)
+
+    async def _place(self) -> None:
+        """The cursor's first position in a tab: somewhere in the content,
+        never the (0,0) corner."""
+        if self.x is None or self.y is None:
+            w, h = self._size()
+            self.x = random.uniform(0.3, 0.7) * w
+            self.y = random.uniform(0.3, 0.65) * h
+            await self._page._call("mouse", type="mouseMoved", x=self.x, y=self.y)
 
     async def move(self, x: float, y: float, steps: int = 1) -> None:
-        steps = max(1, int(steps or 1))
-        x0, y0 = self.x, self.y
-        for i in range(1, steps + 1):
-            px = x0 + (x - x0) * i / steps
-            py = y0 + (y - y0) * i / steps
-            await self._page._call("mouse", type="mouseMoved", x=px, y=py)
+        """To (x, y) along a curve, eased, at a hand's pace. `steps` (the
+        Playwright argument) is a floor: a long way gets more points."""
+        await self._place()
+        x0, y0 = float(self.x), float(self.y)
+        dist = math.hypot(x - x0, y - y0)
+        if dist < 2:
+            self.x, self.y = float(x), float(y)
+            return
+        n = max(int(steps or 1), min(40, max(6, int(dist / 28))))
+        bend = min(120.0, dist * 0.3)
+        c1x = x0 + (x - x0) * random.uniform(0.15, 0.4) + random.uniform(-bend, bend)
+        c1y = y0 + (y - y0) * random.uniform(0.15, 0.4) + random.uniform(-bend, bend)
+        c2x = x0 + (x - x0) * random.uniform(0.6, 0.85) + random.uniform(-bend, bend) * 0.5
+        c2y = y0 + (y - y0) * random.uniform(0.6, 0.85) + random.uniform(-bend, bend) * 0.5
+        for i in range(1, n + 1):
+            t = i / n
+            e = t * t * (3 - 2 * t)                 # ease in and out
+            px, py = _bezier(e, x0, c1x, c2x, x), _bezier(e, y0, c1y, c2y, y)
+            if i < n:
+                px += random.uniform(-0.8, 0.8)
+                py += random.uniform(-0.8, 0.8)
+            await self._page._call("mouse", type="mouseMoved", x=round(px, 1), y=round(py, 1))
+            await asyncio.sleep(random.uniform(0.006, 0.018))
         self.x, self.y = float(x), float(y)
 
+    async def wander(self) -> None:
+        """A small idle drift, the way a resting hand moves the cursor."""
+        await self._place()
+        w, h = self._size()
+        tx = min(w - 20, max(20, float(self.x) + random.uniform(-180, 180)))
+        ty = min(h - 20, max(20, float(self.y) + random.uniform(-120, 120)))
+        await self.move(tx, ty)
+
     async def wheel(self, delta_x: float, delta_y: float) -> None:
-        await self._page._call("mouse", type="mouseWheel", x=self.x, y=self.y,
-                               deltaX=delta_x, deltaY=delta_y)
+        """A scroll of about (delta_x, delta_y) px, sent as a wheel sends it:
+        ~100 px notches in quick flicks of 2-5, a short rest between flicks,
+        with the cursor over the content."""
+        await self._place()
+        w, h = self._size()
+        if not (40 <= float(self.x) <= w - 40 and 60 <= float(self.y) <= h - 40):
+            await self.move(random.uniform(0.35, 0.65) * w, random.uniform(0.35, 0.6) * h)
+        for axis, total in (("deltaY", delta_y), ("deltaX", delta_x)):
+            if not total:
+                continue
+            notches = max(1, round(abs(total) / _NOTCH))
+            sign = 1 if total > 0 else -1
+            flick = random.randint(2, 5)
+            for i in range(notches):
+                params = {"deltaX": 0, "deltaY": 0}
+                params[axis] = sign * _NOTCH
+                await self._page._call("mouse", type="mouseWheel", x=self.x, y=self.y, **params)
+                flick -= 1
+                if flick <= 0 and i < notches - 1:
+                    await asyncio.sleep(random.uniform(0.12, 0.38))
+                    flick = random.randint(2, 5)
+                else:
+                    await asyncio.sleep(random.uniform(0.018, 0.055))
 
     async def down(self, button: str = "left", click_count: int = 1) -> None:
+        await self._place()
         await self._page._call("mouse", type="mousePressed", x=self.x, y=self.y,
                                button=button, clickCount=click_count)
 
     async def up(self, button: str = "left", click_count: int = 1) -> None:
+        await self._place()
         await self._page._call("mouse", type="mouseReleased", x=self.x, y=self.y,
                                button=button, clickCount=click_count)
 
     async def click(self, x: float, y: float, button: str = "left", delay: float = 0) -> None:
-        await self.move(x, y)
+        # Not dead centre: a person lands a few pixels off.
+        await self.move(x + random.uniform(-3, 3), y + random.uniform(-2, 2))
+        await asyncio.sleep(random.uniform(0.04, 0.14))
         await self.down(button)
-        if delay:
-            await asyncio.sleep(delay / 1000)
+        await asyncio.sleep((delay / 1000) if delay else random.uniform(0.055, 0.13))
         await self.up(button)
 
 
 class Keyboard:
+    """Playwright's `page.keyboard`. With no `delay` asked for, keys go in at
+    a typist's uneven pace (and a little slower after a space) rather than
+    all in the same instant."""
+
     def __init__(self, page: "ExtensionPage") -> None:
         self._page = page
 
@@ -266,11 +362,15 @@ class Keyboard:
             await self._page._call("key", text=ch)
             if delay:
                 await asyncio.sleep(delay / 1000)
+            else:
+                gap = random.lognormvariate(math.log(0.11), 0.35)
+                if ch == " ":
+                    gap += random.uniform(0.03, 0.12)
+                await asyncio.sleep(min(0.45, gap))
 
     async def press(self, key: str, delay: float = 0) -> None:
         await self._page._call("key", key=key)
-        if delay:
-            await asyncio.sleep(delay / 1000)
+        await asyncio.sleep((delay / 1000) if delay else random.uniform(0.04, 0.12))
 
     async def insert_text(self, text: str) -> None:
         await self.type(text)
@@ -308,6 +408,11 @@ class ExtensionPage:
             self._url = msg.get("url") or self._url
             for fn in list(self._listeners.get("framenavigated", ())):
                 fn(self)
+        elif event == "dialog":
+            # The extension closed a pop-up (alert / confirm / "Leave site?")
+            # so it could not freeze the tab; worth knowing it was there.
+            log.info(f"tab {self.tab_id}: the page opened a {msg.get('kind')} dialog "
+                     f"({(msg.get('message') or '')[:120]!r}) -- closed it")
         elif event == "closed":
             self._closed = True
             self._close_reason = msg.get("reason") or "tab closed"
@@ -340,16 +445,21 @@ class ExtensionPage:
         return self._closed
 
     async def close(self) -> None:
+        """Done with this page. The TAB is kept for the next page this worker
+        opens (see ExtensionContext.new_page) -- a person browses on in the
+        same tab rather than opening a new window for every profile -- and
+        only really closed when the whole context is."""
         if self._closed:
             return
         self._closed = True
+        self.context.bridge.off_tab(self.tab_id)
+        self.context._forget(self)
+        if self.context._keep(self):
+            return
         try:
             await self.context.bridge.call("closeTab", tabId=self.tab_id, timeout=15)
         except Exception:
             pass
-        finally:
-            self.context.bridge.off_tab(self.tab_id)
-            self.context._forget(self)
 
     async def goto(self, url: str, wait_until: str = "load", timeout: float = 30000,
                    referer: Optional[str] = None) -> Optional[ExtensionResponse]:
@@ -485,12 +595,40 @@ class ExtensionContext:
 
     """Stands in for a Playwright BrowserContext: the analyst's Chrome."""
 
+    # Tabs kept open between pages for reuse; beyond this they are closed.
+    MAX_IDLE_TABS = 1
+
     def __init__(self, platform_id: str = "", bridge: Optional[Bridge] = None) -> None:
         self.platform_id = platform_id
         self.bridge = bridge or default_bridge
         self.pages: list[ExtensionPage] = []
+        # (tab id, url it is on, its cursor, its viewport) of finished pages.
+        self._idle: list[tuple[int, str, tuple, Optional[dict]]] = []
+        self._closing = False
+
+    def _keep(self, page: ExtensionPage) -> bool:
+        """Park a finished page's tab for reuse, unless the context is
+        closing or enough are parked already."""
+        if self._closing or len(self._idle) >= self.MAX_IDLE_TABS:
+            return False
+        self._idle.append((page.tab_id, page.url, (page.mouse.x, page.mouse.y), page.viewport_size))
+        return True
 
     async def new_page(self) -> ExtensionPage:
+        """A page to work in: the tab this worker last finished with if it
+        is still open (so the next profile loads in the same tab, with the
+        cursor where it was -- what a person does), else a new one."""
+        while self._idle:
+            tab_id, url, (mx, my), vp = self._idle.pop()
+            try:
+                await self.bridge.call("evaluate", tabId=tab_id, expression="1", timeout=10)
+            except Exception:
+                continue                     # closed while parked: open a new one
+            page = ExtensionPage(self, tab_id, url=url)
+            page.mouse.x, page.mouse.y = mx, my
+            page.viewport_size = vp
+            self.pages.append(page)
+            return page
         res = await self.bridge.call("newTab", platform=self.platform_id)
         page = ExtensionPage(self, int(res["tabId"]))
         vp = (res or {}).get("viewport")
@@ -526,5 +664,12 @@ class ExtensionContext:
         return list((res or {}).get("cookies") or [])
 
     async def close(self) -> None:
+        self._closing = True
         for page in list(self.pages):
             await page.close()
+        idle, self._idle = self._idle, []
+        for tab_id, *_ in idle:
+            try:
+                await self.bridge.call("closeTab", tabId=tab_id, timeout=15)
+            except Exception:
+                pass

@@ -16,6 +16,8 @@ What is NOT proved here: X's live pages. Checked live separately.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import asyncio
 import json
 
@@ -257,10 +259,17 @@ def _job(urls):
 
 
 class _Connected:
+    """One unnamed Chrome (the single-Chrome setup)."""
     connected = True
 
     async def wait_connected(self, timeout=None):
         return True
+
+    def chromes(self):
+        return [SimpleNamespace(name="")]
+
+    def get(self, name=""):
+        return Bridge()
 
 
 class _Gone:
@@ -268,6 +277,12 @@ class _Gone:
 
     async def wait_connected(self, timeout=None):
         return False
+
+    def chromes(self):
+        return []
+
+    def get(self, name=""):
+        return Bridge()
 
 
 class TestAnalysisRunnerUsesTheChrome:

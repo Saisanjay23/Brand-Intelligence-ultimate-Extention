@@ -1,7 +1,7 @@
 """Where the Brand-Intel Chrome extension connects (see backend/extension/).
 
-    WS  /extension/ws       the extension's single live connection
-    GET /extension/status   is it connected? (never shows the token)
+    WS  /extension/ws       one live connection per Chrome profile
+    GET /extension/status   which Chromes are connected (never the token)
 
 WHO MAY CONNECT. The connection drives the analyst's logged-in Chrome, so
 two checks, both required:
@@ -67,16 +67,21 @@ async def extension_socket(ws: WebSocket) -> None:
     async def close() -> None:
         await ws.close(code=4409)
 
-    info = {"version": str(hello.get("version") or ""), "userAgent": str(hello.get("userAgent") or "")}
-    conn = await bridge.attach(send, close, info)
-    await send(json.dumps({"type": "welcome", "platforms": sorted(extension_platforms())}))
+    info = {"version": str(hello.get("version") or ""), "userAgent": str(hello.get("userAgent") or ""),
+            "name": str(hello.get("name") or "")}
+    attached = await bridge.attach(send, close, info)
+    # The hub answers (that Chrome, its connection number); a lone Bridge
+    # (tests) answers just the number.
+    chrome, conn = attached if isinstance(attached, tuple) else (bridge, attached)
+    await send(json.dumps({"type": "welcome", "name": chrome.name,
+                           "platforms": sorted(extension_platforms())}))
     why = "extension disconnected"
     try:
         while True:
-            bridge.feed(await ws.receive_text())
+            chrome.feed(await ws.receive_text())
     except WebSocketDisconnect as e:
         why = f"extension disconnected (code {e.code})"
     except Exception as e:
         why = f"extension connection failed: {type(e).__name__}: {e}"
     finally:
-        bridge.detach(conn, why)
+        chrome.detach(conn, why)

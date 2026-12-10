@@ -170,3 +170,53 @@ TikTok (built 2026-12-10, tested offline; needs extension 0.2.3):
   search to /notfound, and the run stops with "TikTok is blocked for this IP"
   (geoblocked) -- never "found nothing". It needs your Chrome to reach TikTok
   from outside India (a VPN or proxy) before it can return results.
+
+## Several Chrome profiles = several accounts in parallel (0.3.0)
+
+Each Chrome profile has its own logins, so each profile with this extension
+installed is one more worker. Discovery splits its keywords across them and
+analysis splits its profiles, like the main tool spreads work across pooled
+accounts.
+
+Set up each extra profile once:
+1. In Chrome, click your profile picture (top right) -> **Add** -> create a
+   profile (e.g. "Profile B"). It opens in its own window.
+2. In that window: log in to the fake X / Facebook / Instagram / Threads /
+   TikTok accounts for this profile.
+3. Open `chrome://extensions`, turn on **Developer mode**, **Load unpacked**,
+   pick this `chrome-extension` folder.
+4. Open the extension's options: give it a **name** ("Profile B" -- every
+   profile needs a different one), paste the **pairing token** (the same one
+   for all profiles), **Save and connect**.
+5. Keep that profile's window open (it can be minimised).
+
+How it behaves:
+- `GET /extension/status` lists every connected Chrome under `chromes`.
+- Each profile counts its own profile visits (Instagram's hourly/daily limits
+  apply per profile; Instagram and Threads share one count inside a profile).
+- If one profile is logged out, challenged or rate-limited, it stops and its
+  keyword / profile goes to the others. Only when the LAST one is stopped does
+  the platform stop, with the rest recorded owed by name.
+- A profile that is not logged in to a platform cannot work on it: it stops at
+  the start and the other profiles take its share.
+- Don't log the same fake account into two profiles: the platform would see
+  one account on two devices at once -- exactly what this is meant to avoid.
+
+## Human-like input and robustness (0.4.0)
+
+Learned from how the Claude and ChatGPT browser extensions drive Chrome
+(read from their installed code), plus our own audit:
+
+* **Mouse:** curved, eased paths from where the cursor was (never from the
+  top-left corner); clicks land a few pixels off-centre with a real hold;
+  every event carries `buttons`, pressure and `pointerType` as a real mouse's
+  does. A mousedown with `buttons = 0` is a known automation tell.
+* **Scrolling:** ~100 px wheel notches in short flicks with pauses, over the
+  content -- not one 1000 px jump.
+* **Typing:** uneven, typist-like gaps between keys.
+* **One tab per worker:** the next profile opens in the same tab, like a
+  person browsing on, instead of a new window for every page.
+* **Never stuck:** pop-ups (alert / confirm / "Leave site?") are closed
+  automatically; a crashed page fails at once; taking control of a tab times
+  out after 10 s; a Chrome that stops pinging for 75 s gets no more work.
+* `Runtime.enable` (the classic automation tell) is never called.

@@ -46,10 +46,16 @@ class ExtensionSession:
         from backend.sessions import manager as sessions_engine
         if missing := await sessions_engine.missing_login_cookies(self.platform, self.ctx):
             raise NotLoggedIn(
-                f"your Chrome is not logged in to {registry.display_name(self.platform)} "
-                f"(no {', '.join(missing)} cookie) -- log in there in your normal "
-                "Chrome, then run again")
+                f"{self._which()} is not logged in to {registry.display_name(self.platform)} "
+                f"(no {', '.join(missing)} cookie) -- log in there in that Chrome "
+                "profile, then run again")
         return self
+
+    def _which(self) -> str:
+        """'your Chrome' or "your Chrome 'Profile B'": with several profiles
+        connected, a refusal must say which one to go and fix."""
+        name = getattr(self.bridge, "name", "") or ""
+        return f"your Chrome {name!r}" if name else "your Chrome"
 
     async def pause(self, mult: float = 1.0) -> None:
         """Same pacing as a launched session (stealth/browser.py::Session.pause):

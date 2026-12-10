@@ -176,7 +176,10 @@ class TestSearchBoxPieces:
         box = page.get_by_placeholder("Search").first
         assert await box.is_visible()
         await box.click(timeout=1000, force=True)
-        assert clicks == [(110, 40)]
+        # the middle, give or take the few pixels a hand lands off
+        assert len(clicks) == 1
+        (cx, cy), = clicks
+        assert abs(cx - 110) <= 3 and abs(cy - 40) <= 2, clicks
 
     @pytest.mark.asyncio
     async def test_shortcuts_reach_the_extension_whole(self, fast):
