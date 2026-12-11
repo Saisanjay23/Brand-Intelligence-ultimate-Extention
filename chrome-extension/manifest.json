@@ -1,19 +1,22 @@
 {
   "manifest_version": 3,
   "name": "Brand-Intel Browser Link",
-  "version": "0.4.0",
-  "description": "Runs Brand Intelligence discovery in this Chrome, using its own logins. Talks only to the Brand Intelligence backend on this computer.",
+  "version": "0.5.0",
+  "description": "Explore the current page with a local assistant and run Brand Intelligence discovery through the backend on this computer.",
   "minimum_chrome_version": "116",
   "permissions": [
     "debugger",
     "tabs",
     "storage",
     "alarms",
-    "cookies"
+    "cookies",
+    "activeTab",
+    "scripting",
+    "sidePanel"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*",
+    "*://127.0.0.1/*",
+    "*://localhost/*",
     "https://x.com/*",
     "https://*.x.com/*",
     "https://twitter.com/*",
@@ -33,7 +36,11 @@
     "service_worker": "background.js"
   },
   "options_page": "options.html",
+  "side_panel": { "default_path": "assistant.html" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:* http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*"
+  },
   "action": {
-    "default_title": "Brand-Intel Browser Link"
+    "default_title": "Open Brand-Intel page assistant"
   }
 }

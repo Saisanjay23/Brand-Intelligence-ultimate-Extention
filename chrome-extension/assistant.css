@@ -1,0 +1,72 @@
+:root {
+  color-scheme: dark;
+  --base: #0d1422;
+  --surface: #162032;
+  --border: #36435a;
+  --text: #f1f4fa;
+  --muted: #abb7cd;
+  --accent: #c7a9ff;
+  --button: #5b32a2;
+  --error: #ffbab5;
+  font: 14px/1.5 "Inter", "Segoe UI", sans-serif;
+  background: var(--base);
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+header, footer { padding: 14px 18px; flex: none; }
+header, .brand, .command-heading, form { display: flex; align-items: center; gap: 10px; }
+header, .command-heading { justify-content: space-between; }
+header { border-bottom: 1px solid var(--border); }
+.brand { font-weight: 650; letter-spacing: -.02em; }
+.brand-mark {
+  width: 14px; height: 14px; display: inline-block; border: 3px solid var(--accent);
+  border-radius: 4px 4px 4px 1px; transform: rotate(-8deg); box-shadow: 3px 2px 0 #6044a0;
+}
+main { min-height: 0; flex: 1 1 auto; overflow-y: auto; scrollbar-width: thin; }
+.intro { padding: 24px 18px 16px; }
+h1 { margin: 0; font-size: clamp(23px, 7vw, 31px); line-height: 1.2; letter-spacing: -.04em; }
+.intro > p { margin: 6px 0 16px; color: var(--muted); }
+.page-card { display: flex; gap: 12px; align-items: center; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; }
+.page-icon { position: relative; flex: none; border: 1.5px solid var(--accent); width: 21px; height: 18px; border-radius: 4px; }
+.page-icon::before { content: ""; position: absolute; top: 4px; left: 0; right: 0; border-top: 1px solid var(--accent); }
+.page-context { display: grid; min-width: 0; }
+.caption, #page-site { font-size: 12px; color: var(--muted); }
+#page-title, #page-site { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#transcript { display: grid; gap: 16px; padding: 0 18px 20px; }
+#transcript:empty { padding: 0; }
+.turn { min-width: 0; border-top: 1px solid var(--border); padding-top: 12px; }
+.turn h2, .command-heading h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.turn h2 { color: var(--accent); overflow-wrap: anywhere; }
+.turn p, .turn ol { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn ol { padding-left: 24px; }
+.turn li + li { margin-top: 5px; }
+.turn details { margin-top: 8px; }
+.turn summary { color: var(--accent); font-size: 13px; cursor: pointer; }
+.turn.error p { color: var(--error); }
+footer { background: var(--surface); border-top: 1px solid var(--border); }
+.command-heading { margin-bottom: 8px; }
+.shortcuts { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+button, input { font: inherit; color: inherit; }
+button { border: 1px solid var(--border); border-radius: 6px; background: var(--base); padding: 5px 9px; cursor: pointer; }
+button:hover:enabled { border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: default; }
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.text-button { font-size: 13px; padding: 4px 2px; color: var(--accent); border-color: transparent; background: transparent; }
+.shortcuts button { font-size: 13px; }
+form { align-items: stretch; gap: 7px; }
+input { flex: 1 1 auto; width: 0; min-width: 0; padding: 10px; background: var(--base); border: 1px solid var(--border); border-radius: 7px; }
+input::placeholder { color: var(--muted); }
+#run, #stop { flex: none; padding: 8px 14px; font-weight: 650; }
+#run { background: var(--button); border-color: #9a74d3; color: white; }
+#model-setup p { margin: 8px 0 4px; font-size: 13px; }
+#status { margin: 7px 0 0; min-height: 1.5em; font-size: 12px; color: var(--muted); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-height: 420px) {
+  body { height: auto; min-height: 100dvh; }
+  main { overflow: visible; }
+  .intro { padding-top: 12px; }
+}
+@media (prefers-color-scheme: light) {
+  :root { color-scheme: light; --base: #fbfaff; --surface: #f1f0f7; --border: #c9c7d6; --text: #202236; --muted: #525b70; --accent: #62339e; --error: #942f2b; }
+}

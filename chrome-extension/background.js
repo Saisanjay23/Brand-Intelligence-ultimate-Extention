@@ -17,7 +17,7 @@
 //     classic automation tell -- is never called.
 //   * Mouse and keys go through Input.dispatch*Event: real, trusted events.
 
-const DEFAULT_BACKEND = "ws://127.0.0.1:8001/extension/ws";
+importScripts("backend-address.js", "assistant-actions.js");
 const VERSION = chrome.runtime.getManifest().version;
 // Response types the backend's engines read. Images, scripts, fonts and
 // media are never forwarded (the engines never look at them).
@@ -36,7 +36,7 @@ function withTimeout(promise, ms, message) {
 
 let ws = null;          // the authenticated socket, once "welcome" arrives
 let pending = null;     // a socket still saying hello
-let probing = false;    // checking the backend is up before opening a socket
+let connecting = null;  // identifies the settings read and probe for the current attempt
 let retryMs = 2000;
 let retryTimer = null;
 let pingTimer = null;
@@ -74,7 +74,7 @@ async function readSettings() {
     name = "Chrome-" + Math.random().toString(36).slice(2, 6);
     await chrome.storage.local.set({ name });
   }
-  return { url: (backendUrl || DEFAULT_BACKEND).trim(), token: (token || "").trim(), name: name.trim() };
+  return { url: normalizeBackendAddress(backendUrl), token: (token || "").trim(), name: name.trim() };
 }
 
 // -------------------------------------------------------------- connection
@@ -93,10 +93,10 @@ async function backendUp(wsUrl) {
     u.search = "";
     statusUrl = u.toString();
   } catch (e) {
-    return true; // unusual address: let the WebSocket report what is wrong
+    return false;
   }
   try {
-    const r = await fetch(statusUrl, { cache: "no-store" });
+    const r = await fetch(statusUrl, { cache: "no-store", redirect: "error", credentials: "omit" });
     return r.status > 0;
   } catch (e) {
     return false;
@@ -110,17 +110,30 @@ function retryLater() {
 }
 
 async function connect() {
-  if (ws || pending || probing) return;
+  await startupCleanup;
+  if (ws || pending || connecting) return;
+  const attempt = Symbol();
+  connecting = attempt;
   clearTimeout(retryTimer);
-  const { url, token, name } = await readSettings();
+  let settings;
+  try {
+    settings = await readSettings();
+  } catch (error) {
+    if (connecting !== attempt) return;
+    connecting = null;
+    await setStatus("off", error.message || "Check the saved backend address in pairing settings.");
+    return;
+  }
+  if (connecting !== attempt) return;
+  const { url, token, name } = settings;
   if (!token) {
+    connecting = null;
     await setStatus("refused", "No pairing token yet. Open this extension's options and paste it.");
     return;
   }
-  probing = true;
-  let up = false;
-  try { up = await backendUp(url); } finally { probing = false; }
-  if (ws || pending) return; // another call connected meanwhile
+  const up = await backendUp(url);
+  if (connecting !== attempt) return; // the user changed the pairing settings
+  connecting = null;
   if (!up) {
     await setStatus("off", "Backend not reachable. Is it running?");
     retryLater();
@@ -135,11 +148,13 @@ async function connect() {
   }
   pending = sock;
   sock.onopen = () => {
+    if (pending !== sock) return;
     sock.send(JSON.stringify({ type: "hello", token, name, version: VERSION, userAgent: navigator.userAgent }));
   };
   sock.onmessage = (ev) => onMessage(sock, ev.data);
   sock.onerror = () => {};
   sock.onclose = (ev) => {
+    if (sock !== ws && sock !== pending) return;
     if (pending === sock) pending = null;
     const wasLive = ws === sock;
     if (wasLive) {
@@ -157,8 +172,13 @@ async function connect() {
 }
 
 function reconnect() {
-  for (const s of [ws, pending]) { try { s && s.close(); } catch (e) { /* closing anyway */ } }
+  const previous = [ws, pending];
   ws = pending = null;
+  connecting = null;
+  clearInterval(pingTimer);
+  clearTimeout(retryTimer);
+  closeAllTabs("pairing settings changed");
+  for (const s of previous) { try { s && s.close(); } catch (e) { /* closing anyway */ } }
   retryMs = 2000;
   connect();
 }
@@ -172,10 +192,12 @@ function emit(obj) {
 }
 
 async function onMessage(sock, raw) {
+  if (sock !== pending && sock !== ws) return;
   let msg;
   try { msg = JSON.parse(raw); } catch (e) { return; }
   if (msg.type === "welcome") {
-    if (pending === sock) pending = null;
+    if (pending !== sock) return;
+    pending = null;
     ws = sock;
     retryMs = 2000;
     clearInterval(pingTimer);
@@ -208,9 +230,19 @@ function tabState(tabId) {
   return t;
 }
 
-async function rememberWindows() {
-  const ids = [...tabs.values()].map((t) => t.windowId);
-  try { await chrome.storage.session.set({ workerWindows: ids }); } catch (e) { /* best effort */ }
+function workerTabKey(tabId) {
+  return `workerTab:${tabId}`;
+}
+
+async function removeWorkerTab(tabId) {
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    // A failed removal can mean the tab already closed. Keep its marker if
+    // the tab still exists so startup can retry the removal.
+    try { await chrome.tabs.get(tabId); return; } catch { /* already gone */ }
+  }
+  try { await chrome.storage.session.remove(workerTabKey(tabId)); } catch { /* retry on startup */ }
 }
 
 async function closeTab(tabId, reason) {
@@ -219,8 +251,7 @@ async function closeTab(tabId, reason) {
   tabs.delete(tabId);
   finishNav(t, null, new Error(reason || "tab closed"));
   try { await chrome.debugger.detach({ tabId }); } catch (e) { /* already detached */ }
-  try { await chrome.windows.remove(t.windowId); } catch (e) { /* already gone */ }
-  await rememberWindows();
+  await removeWorkerTab(tabId);
 }
 
 function closeAllTabs(reason) {
@@ -228,6 +259,7 @@ function closeAllTabs(reason) {
 }
 
 async function newTab() {
+  const owner = ws;
   const win = await chrome.windows.create({
     url: "about:blank", focused: false, type: "normal", width: 1280, height: 900,
   });
@@ -236,9 +268,12 @@ async function newTab() {
     tabId, windowId: win.id, mainFrameId: null, worldId: null, url: "about:blank",
     requests: new Map(), nav: null,
   };
-  tabs.set(tabId, t);
-  await rememberWindows();
   try {
+    // Independent session keys keep concurrent creations and closures from
+    // overwriting one another's ownership records.
+    await chrome.storage.session.set({ [workerTabKey(tabId)]: tabId });
+    if (ws !== owner) throw new Error("the backend disconnected while opening the tab");
+    tabs.set(tabId, t);
     await withTimeout(chrome.debugger.attach({ tabId }, "1.3"), ATTACH_TIMEOUT_MS,
       "Chrome did not hand over the tab in time (DevTools open on it, or the page crashed)");
     await cdp(tabId, "Page.enable");
@@ -252,7 +287,8 @@ async function newTab() {
     t.mainFrameId = tree.frameTree.frame.id;
     await applyFetch(t);
   } catch (e) {
-    await closeTab(tabId, "could not attach");
+    if (tabs.has(tabId)) await closeTab(tabId, "could not attach");
+    else await removeWorkerTab(tabId);
     throw new Error(`could not take control of the new tab: ${e.message || e}`);
   }
   const vp = await evaluate(t, "({width: innerWidth, height: innerHeight})").catch(() => null);
@@ -668,27 +704,66 @@ async function handle(msg) {
 
 // ----------------------------------------------------------------- startup
 
-async function cleanupStaleWindows() {
-  // A service worker restart forgets its tabs; close the windows it left.
+async function cleanupStaleTabs() {
   try {
-    const { workerWindows } = await chrome.storage.session.get("workerWindows");
-    for (const id of workerWindows || []) {
-      try { await chrome.windows.remove(id); } catch (e) { /* already closed */ }
+    const records = await chrome.storage.session.get(null);
+    for (const [key, tabId] of Object.entries(records)) {
+      if (Number.isInteger(tabId) && tabId >= 0 && key === workerTabKey(tabId)) {
+        await removeWorkerTab(tabId);
+      }
     }
-    await chrome.storage.session.set({ workerWindows: [] });
+    // Older releases recorded only window IDs. They cannot tell us which
+    // tab was ours, and the user may have added their own tabs since.
+    if ("workerWindows" in records) await chrome.storage.session.remove("workerWindows");
   } catch (e) { /* best effort */ }
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-  if (msg && msg.type === "reconnect") { reconnect(); reply({ ok: true }); }
+async function handleAssistantRequest(msg) {
+  if (!Number.isInteger(msg.tabId) || !/^https?:\/\//i.test(msg.expectedUrl || "")) {
+    return { ok: false, message: "Open the assistant on an HTTP or HTTPS page." };
+  }
+  if (!["outline", "links", "scrollDown", "scrollUp", "find", "read"].includes(msg.command)) {
+    return { ok: false, message: "Unknown page command. Type help to see the available commands." };
+  }
+  const [active] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
+  if (active?.id !== msg.tabId || active.url !== msg.expectedUrl || active.pendingUrl) {
+    return { ok: false, message: "The active page changed. Run the command again on the current page." };
+  }
+  if (tabs.has(msg.tabId)) {
+    return { ok: false, message: "A dashboard job is using this tab. Open the assistant in your own tab." };
+  }
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId: msg.tabId, frameIds: [0] },
+      world: "ISOLATED",
+      func: runAssistantPageAction,
+      args: [msg.command, msg.query || "", msg.expectedUrl]
+    });
+    return frame?.result || { ok: false, message: "The page changed before the command finished. Try again." };
+  } catch (error) {
+    return { ok: false, message: "Chrome could not access this page. Click the extension icon on this tab and try again. Chrome restricts access to some pages." };
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (sender.id !== chrome.runtime.id) return false;
+  if (msg?.type === "assistant.run" && sender.url === chrome.runtime.getURL("assistant.html")) {
+    handleAssistantRequest(msg).then(reply, () => reply({ ok: false, message: "The active tab is unavailable." }));
+    return true;
+  }
+  if (msg?.type === "reconnect" && sender.url === chrome.runtime.getURL("options.html")) {
+    reconnect();
+    reply({ ok: true });
+  }
   return false;
 });
 
-chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+chrome.action.onClicked.addListener((tab) => chrome.sidePanel.open({ windowId: tab.windowId }));
 
+const startupCleanup = cleanupStaleTabs();
 chrome.alarms.create("bi-reconnect", { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === "bi-reconnect") connect(); });
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 
-cleanupStaleWindows().then(connect);
+connect();

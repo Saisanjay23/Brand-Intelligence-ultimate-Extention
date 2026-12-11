@@ -18,8 +18,20 @@ async function showStatus() {
 }
 
 $("save").addEventListener("click", async () => {
+  const field = $("url");
+  let backendUrl;
+  try {
+    backendUrl = normalizeBackendAddress(field.value);
+  } catch (error) {
+    $("url-error").textContent = error.message;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+    return;
+  }
+  field.removeAttribute("aria-invalid");
+  $("url-error").textContent = "";
   await chrome.storage.local.set({
-    backendUrl: $("url").value.trim(), token: $("token").value.trim(), name: $("name").value.trim(),
+    backendUrl, token: $("token").value.trim(), name: $("name").value.trim(),
   });
   await chrome.runtime.sendMessage({ type: "reconnect" });
   $("status").textContent = "Connecting…";

@@ -21,7 +21,7 @@
   <h1>Brand-Intel Browser Link</h1>
   <p class="sub">Lets the Brand Intelligence tool on this computer run its searches in this Chrome, with this Chrome's own logins.</p>
 
-  <div id="status">Checking…</div>
+  <div id="status" role="status">Checking…</div>
 
   <label for="name">This Chrome's name</label>
   <input id="name" type="text" spellcheck="false" maxlength="40" placeholder="Profile A">
@@ -32,11 +32,13 @@
   <div class="hint">Get it by running <code>python -m backend.extension.token</code> in the tool's folder.</div>
 
   <label for="url">Backend address</label>
-  <input id="url" type="text" spellcheck="false" placeholder="ws://127.0.0.1:8001/extension/ws">
-  <div class="hint">Leave empty for the default (the extension copy of the tool on port 8001).</div>
+  <input id="url" type="text" spellcheck="false" aria-describedby="url-hint url-error" placeholder="ws://127.0.0.1:8001/extension/ws">
+  <div id="url-hint" class="hint">Use localhost or 127.0.0.1, or leave empty to use port 8001 on this computer.</div>
+  <div id="url-error" role="alert"></div>
 
   <button id="save">Save and connect</button>
 
+  <script src="backend-address.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

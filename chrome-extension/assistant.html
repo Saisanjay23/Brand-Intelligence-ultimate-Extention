@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page assistant · Brand-Intel</title>
+  <link rel="stylesheet" href="assistant.css">
+  <script src="assistant-model.js" defer></script>
+  <script src="assistant.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Brand-Intel</div>
+    <button id="settings" class="text-button" type="button">Settings</button>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>Page assistant</h1>
+      <p>Read, search, or ask about the current page.</p>
+      <div class="page-card">
+        <span class="page-icon" aria-hidden="true"></span>
+        <div class="page-context">
+          <span class="caption">Current tab</span>
+          <strong id="page-title" dir="auto">Reading tab…</strong>
+          <span id="page-site" dir="auto"></span>
+        </div>
+      </div>
+    </div>
+    <div id="transcript" role="region" aria-label="Command results" tabindex="0"></div>
+  </main>
+  <footer>
+    <section class="command-area" aria-label="Page commands">
+      <div class="command-heading">
+        <h2>Commands</h2>
+        <button type="button" class="text-button" data-command="help">Help</button>
+      </div>
+      <div class="shortcuts">
+        <button type="button" data-command="read">Read text</button>
+        <button type="button" data-command="summarize">Summarize</button>
+        <button type="button" id="ask-question">Ask a question</button>
+        <button type="button" data-command="outline">Outline</button>
+        <button type="button" data-command="links">Links</button>
+        <button type="button" id="find-text">Find text</button>
+        <button type="button" data-command="scroll up">Scroll up</button>
+        <button type="button" data-command="scroll down">Scroll down</button>
+      </div>
+    </section>
+    <form id="composer" autocomplete="off">
+      <label class="sr-only" for="command">Page command</label>
+      <input id="command" type="text" placeholder="Type a command or question…" maxlength="1500" dir="auto">
+      <button type="submit" id="run">Run</button>
+      <button type="button" id="stop" hidden>Stop</button>
+    </form>
+    <div id="model-setup" hidden>
+      <p>Chrome will download the model to this device.</p>
+      <button type="button" id="prepare">Set up on-device AI</button>
+    </div>
+    <p id="status" role="status" aria-atomic="true"></p>
+  </footer>
+</body>
+</html>
