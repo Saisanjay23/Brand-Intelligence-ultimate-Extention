@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from urllib.parse import quote
 
-from backend.platforms.scan_options import cancelled
+from backend.platforms.scan_options import cancelled, cap_prefix, cap_reached
 from backend.shared import diagnostics
 from backend.shared.avatars import extract_instagram_hd_avatar, looks_like_placeholder
 from backend.shared.extraction import run_strategies
@@ -1424,9 +1424,7 @@ class Discovery:
             nonlocal notified
             if on_progress is None:
                 return
-            users = list(by_name.values())
-            if self.a.max_results:
-                users = users[: self.a.max_results]
+            users = cap_prefix(self.a, by_name.values())
             fresh = users[notified:]
             if not fresh:
                 return
@@ -1573,7 +1571,7 @@ class Discovery:
                     out.complete = True
                     break
 
-                if self.a.max_results and len(by_name) >= self.a.max_results:
+                if cap_reached(self.a, by_name.values()):
                     # Stop the instant the caller's own cap is satisfied --
                     # same "cap:results" vocabulary the other platforms use
                     # for this. Deliberately checked before computing the
@@ -1792,7 +1790,7 @@ class Discovery:
                 if u.url
             ]
             if self.a.max_results:
-                out.hits = out.hits[: self.a.max_results]
+                out.hits = cap_prefix(self.a, out.hits)
         except Exception as e:
             out.stopped, out.error = "error", f"{type(e).__name__}: {e}"
             out.where = diagnostics.where(e)

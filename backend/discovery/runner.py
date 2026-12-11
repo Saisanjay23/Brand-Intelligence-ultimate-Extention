@@ -45,6 +45,7 @@ from backend.extension.bridge import uses_extension
 from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
 from backend.extension.session import ExtensionSession
 from backend.extension import rhythm as chrome_rhythm
+from backend.platforms.scan_options import idents
 from backend.database import storage_scope
 from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import discovery_job_repository as receipts
@@ -2471,6 +2472,24 @@ class DiscoveryRunner:
                         # nothing for minutes -- see scan_options.cancelled.
                         cancel=job.cancel,
                     )
+                    # NO-MISS INCREMENTAL SWEEPS (scan_options.py, "the cap
+                    # counts only new"): what this client already has on
+                    # this platform, so known results cost no cap and need
+                    # no name-recovering visit. Best-effort: without it the
+                    # sweep runs exactly as it always did.
+                    if (settings.discovery_cap_counts_new_only
+                            or settings.discovery_skip_known_profile_visits):
+                        try:
+                            known, named = await profiles_db.known_identifiers(
+                                job.group_id, platform_id)
+                            options.known = known
+                            options.cap_counts_new = bool(settings.discovery_cap_counts_new_only)
+                            if settings.discovery_skip_known_profile_visits:
+                                options.known_named = named
+                        except Exception as e:      # noqa: BLE001 - an optimisation, never fatal
+                            log.warning(f"{label}: could not read known profiles "
+                                        f"({type(e).__name__}: {e}) -- every result counts "
+                                        f"towards the cap this run")
                     make_discoverer = None
 
                     if session_item.get("anonymous"):
@@ -2598,10 +2617,15 @@ class DiscoveryRunner:
                             platform_id, tab, kw_type, run.max_results,
                             run.platform_limits, run.platform_tab_limits,
                         )
+                        # Counting only new results, the sweep still ends:
+                        # at most `discovery_cap_depth_multiplier` x the cap.
+                        total = (int(cap * max(1.0, settings.discovery_cap_depth_multiplier))
+                                 if cap and options.cap_counts_new else 0)
                         if own_options:
-                            disc = make_discoverer(replace(options, max_results=cap))
+                            disc = make_discoverer(replace(options, max_results=cap, max_total=total))
                         else:
                             options.max_results = cap
+                            options.max_total = total
                             disc = discoverer
                         # RESULTS AS THEY ARE FOUND, NOT WHEN THE SWEEP ENDS.
                         #
@@ -2808,6 +2832,12 @@ class DiscoveryRunner:
                             return ""
 
                         dur = time.time() - t0
+                        # What this sweep found is known from here on: a
+                        # later keyword in this run meeting it again does
+                        # not spend its cap on it.
+                        if options.cap_counts_new and sweep.hits:
+                            options.known = options.known | frozenset(
+                                i for h in sweep.hits for i in idents(h))
                         # WHATEVER STREAMING DID NOT ALREADY SAVE. On an
                         # engine that streams this is usually empty, and on
                         # one that does not it is the whole sweep -- which

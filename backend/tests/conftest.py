@@ -63,6 +63,20 @@ def _extension_mode_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_known_profiles(monkeypatch):
+    """A discovery worker reads the client's stored profiles before it
+    sweeps (profile_repository.known_identifiers, for the no-miss cap). No
+    test may reach a real MongoDB for that: by default the client has none.
+    test_incremental_discovery.py sets its own."""
+    from backend.database.repositories import profile_repository
+
+    async def _none(client_id, platform):
+        return frozenset(), frozenset()
+
+    monkeypatch.setattr(profile_repository, "known_identifiers", _none)
+
+
+@pytest.fixture(autouse=True)
 def _chrome_sessions_off(monkeypatch):
     """Working hours, breaks and lunch (extension/rhythm.py) depend on the
     clock, so a test run at 23:00 would find every Chrome resting. Off for

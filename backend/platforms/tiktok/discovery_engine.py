@@ -65,7 +65,7 @@ from typing import Any, Iterator, Optional
 from urllib.parse import quote, urlparse
 
 from backend.config.settings import settings
-from backend.platforms.scan_options import cancelled
+from backend.platforms.scan_options import cancelled, cap_prefix, cap_reached
 from backend.shared import diagnostics
 from backend.shared.tasks import spawn
 from backend.shared.extraction import run_strategies
@@ -1206,7 +1206,7 @@ async def user_cards(page) -> list[TikTokUser]:
 
 async def search_users(
     keywords: list[str], timeout_s: float = 45.0, max_results: int = 0,
-    probe: Any = None,
+    probe: Any = None, opts: Any = None,
 ) -> dict[str, list[TikTokUser]]:
     """{keyword: name-matched accounts} from TikTok's Users tab.
 
@@ -1219,7 +1219,7 @@ async def search_users(
     try:
         async with anonymous_context() as ctx:
             for kw in keywords:
-                out[kw] = await _users_for(ctx, kw, timeout_s, max_results, probe)
+                out[kw] = await _users_for(ctx, kw, timeout_s, max_results, probe, opts)
                 log.info(f"tiktok/users {kw!r}: {len(out[kw])} account(s)")
     except Exception as e:
         log.warning(f"tiktok/users: account search unavailable -- {type(e).__name__}: {e}")
@@ -1227,7 +1227,7 @@ async def search_users(
 
 
 async def search_users_in(ctx, keywords: list[str], timeout_s: float = 45.0,
-                           max_results: int = 0, probe: Any = None,
+                           max_results: int = 0, probe: Any = None, opts: Any = None,
                           ) -> dict[str, list[TikTokUser]]:
     """`search_users` against a context the caller already owns -- used when
     a sweep is ALREADY running anonymously and must not try to take the
@@ -1235,7 +1235,7 @@ async def search_users_in(ctx, keywords: list[str], timeout_s: float = 45.0,
     out: dict[str, list[TikTokUser]] = {}
     for kw in keywords:
         try:
-            out[kw] = await _users_for(ctx, kw, timeout_s, max_results, probe)
+            out[kw] = await _users_for(ctx, kw, timeout_s, max_results, probe, opts)
         except Exception as e:
             log.warning(f"tiktok/users {kw!r}: {type(e).__name__}: {e}")
             out[kw] = []
@@ -1245,7 +1245,7 @@ async def search_users_in(ctx, keywords: list[str], timeout_s: float = 45.0,
 
 async def _users_for(
     ctx, keyword: str, timeout_s: float, max_results: int = 0,
-    probe: Any = None,
+    probe: Any = None, opts: Any = None,
 ) -> list[TikTokUser]:
     """One keyword's Users tab, read off `/api/search/user/full/`, scrolled
     to the end of the list the same way the Top tab is.
@@ -1332,7 +1332,10 @@ async def _users_for(
         await harvest()
         stalls = 0
         for _ in range(25):
-            if max_results and len(ordered) >= max_results:
+            # With the sweep's own options the cap counts only results the
+            # client does not have yet (scan_options.cap_reached).
+            if (cap_reached(opts, ordered.values()) if opts is not None
+                    else (max_results and len(ordered) >= max_results)):
                 # This loop used to have no idea a cap even existed, and
                 # would run all 25 scrolls (~55s) even when the Top tab
                 # sweep calling in here already had all the results it
@@ -1616,6 +1619,9 @@ class Discovery:
                 # cap either -- counting it stopped a sweep one short.
                 return len(by_username) - (1 if self._viewer and self._viewer in by_username else 0)
 
+            def _found_users() -> list:
+                return [u for k, u in by_username.items() if not (self._viewer and k == self._viewer)]
+
             stalls = 0
             while True:
                 # TikTok's search API answered with a throttle or a
@@ -1627,7 +1633,7 @@ class Discovery:
                 if cancelled(self.a):
                     out.stopped = "cancelled"
                     break
-                if self.a.max_results and _found() >= self.a.max_results:
+                if cap_reached(self.a, _found_users()):
                     out.stopped = "cap:results"
                     break
                 if self.a.max_pages and out.pages >= self.a.max_pages:
@@ -1760,7 +1766,7 @@ class Discovery:
                 await self._merge_user_accounts(out, probe)
 
             if self.a.max_results:
-                out.hits = out.hits[: self.a.max_results]
+                out.hits = cap_prefix(self.a, out.hits)
         except Exception as e:
             out.stopped, out.error = "error", f"{type(e).__name__}: {e}"
             out.where = diagnostics.where(e)
@@ -1795,12 +1801,13 @@ class Discovery:
                 # what running in that Chrome is meant to avoid.
                 found = (await search_users_in(
                     self.ctx, [out.keyword], max_results=self.a.max_results,
-                    probe=probe,
+                    probe=probe, opts=self.a,
                 )).get(out.keyword) or []
             else:
                 # search_users takes the lock itself, via anonymous_context
                 found = (await search_users(
                     [out.keyword], max_results=self.a.max_results, probe=probe,
+                    opts=self.a,
                 )).get(out.keyword) or []
         except Exception as e:
             log.warning(f"tiktok/users {out.keyword!r}: skipped -- {type(e).__name__}: {e}")

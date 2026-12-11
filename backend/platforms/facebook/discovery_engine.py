@@ -52,7 +52,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Optional
 from urllib.parse import parse_qs, quote, urlparse
 
-from backend.platforms.scan_options import cancelled
+from backend.platforms.scan_options import (cancelled, cap_prefix, cap_reached, is_known_named,
+                                            new_count)
 from backend.shared import diagnostics
 from backend.shared.tasks import spawn
 from backend.shared.pushback import (CHALLENGED, EXPIRED, THROTTLED, Signal,
@@ -775,7 +776,7 @@ def rank_hits(hits: Iterable[Hit]) -> list[Hit]:
     return sorted(hits, key=lambda h: h.source != "graphql")
 
 
-def capped_hits(hits: Iterable[Hit], cap: int) -> list[Hit]:
+def capped_hits(hits: Iterable[Hit], cap: int, opts: Any = None) -> list[Hit]:
     """Exactly `cap` results (or every one of them, when cap is 0/uncapped),
     keeping the ones Facebook ranked highest.
 
@@ -800,6 +801,10 @@ def capped_hits(hits: Iterable[Hit], cap: int) -> list[Hit]:
     showed, a backfill is an id we reconstructed a row for.
     """
     ranked = rank_hits(hits)
+    if opts is not None and cap:
+        # The sweep's own options: counting only results the client does
+        # not have yet (scan_options.cap_prefix), same prefix rule.
+        return cap_prefix(opts, ranked)
     return ranked[:cap] if cap else ranked
 
 
@@ -1861,7 +1866,7 @@ class Discovery:
                 # results come from -- instead of guessing at it.
                 if hit.entity_id not in parsed_any:
                     parsed_any[hit.entity_id] = hit
-                if cap and len(by_id) >= cap:
+                if cap and cap_reached(self.a, by_id.values()):
                     break
                 if hit.entity_id not in by_id:
                     by_id[hit.entity_id] = hit
@@ -2091,7 +2096,7 @@ class Discovery:
                     break
                 if _pushback_stop():
                     break
-                if cap and len(by_id) >= cap:
+                if cap and cap_reached(self.a, by_id.values()):
                     out.stopped = "cap:results"
                     break
                 if self.a.max_pages and out.pages >= self.a.max_pages:
@@ -2236,8 +2241,12 @@ class Discovery:
 
             unresolved_in_by_id = {
                 eid for eid, h in by_id.items()
-                if _needs_name(eid, h)
-                or (TRUST_PAGE_CONTEXT_AVATAR and (not h.avatar or not h.has_custom_pic))
+                if (_needs_name(eid, h)
+                    or (TRUST_PAGE_CONTEXT_AVATAR and (not h.avatar or not h.has_custom_pic)))
+                # NO VISIT FOR A PROFILE ALREADY STORED WITH A NAME: the
+                # visit could only recover that name, and a blank field
+                # never overwrites a stored one, so the stored name stands.
+                and not is_known_named(self.a, eid)
             }
             # deliberately NOT `| unshown`, see the comment above: those
             # ids mostly have no viewable profile behind them, so visiting
@@ -2277,8 +2286,14 @@ class Discovery:
             # page load is never spent recovering something already
             # downloaded and understood.
             already_known = missing & parsed_any.keys()
+            # Ids the client already has stored with a name need no visit
+            # either (see `unresolved_in_by_id` above).
+            stored = {eid for eid in missing - already_known if is_known_named(self.a, eid)}
+            # Counting only new results, the room left is what NEW results
+            # have not used yet (scan_options.cap_reached).
             missing_worth_visiting = _worth_visiting(
-                missing - already_known, cap=cap, parsed=len(by_id),
+                missing - already_known - stored, cap=cap,
+                parsed=new_count(self.a, by_id.values()),
                 order=rendered_order)
             to_resolve = _in_platform_order(
                 missing_worth_visiting | unresolved_in_by_id, rendered_order)
@@ -2315,8 +2330,8 @@ class Discovery:
                     f"[facebook] {keyword!r}/{tab}: resolve {len(to_resolve)} "
                     f"= {len(missing_worth_visiting)} unparsed-edge + {len(unresolved_in_by_id)} nameless-edge "
                     f"(of {len(by_id)} parsed, {len(rendered_ids)} rendered, "
-                    f"{len(already_known)} from parsed edges, "
-                    f"{len(missing) - len(already_known) - len(missing_worth_visiting)} skipped as cap-doomed)"
+                    f"{len(already_known)} from parsed edges, {len(stored)} already stored, "
+                    f"{len(missing) - len(already_known) - len(stored) - len(missing_worth_visiting)} skipped as cap-doomed)"
                 )
             if to_resolve and cancelled(self.a):
                 # THE OTHER HALF OF THE 15-MINUTE WAIT. Reconciliation is a
@@ -2456,7 +2471,7 @@ class Discovery:
             # THE LAST OF THE THREE CAP CHECKS, and the only one that can
             # give an exact N. See `capped_hits` for what each of the three
             # is for and why none of them is redundant.
-            out.hits = [hit_to_row(h) for h in capped_hits(chain.value or [], cap)]
+            out.hits = [hit_to_row(h) for h in capped_hits(chain.value or [], cap, self.a)]
             out.reported_total = state.total_results if state else None
         except Exception as e:
             out.stopped, out.error = "error", f"{type(e).__name__}: {e}"

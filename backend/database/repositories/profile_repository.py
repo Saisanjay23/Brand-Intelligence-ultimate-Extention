@@ -80,6 +80,8 @@ DISCOVERY_FIELDS = (
     # (asset path changed, not just expired CDN signatures). Surfaces the
     # profile in the "New" triage tab so analysts catch impersonation pivots.
     "avatar_changed_at", "avatar_previous_url", "avatar_previous_sha",
+    # The same for a NAME or HANDLE: a repeat sweep saw the account renamed.
+    "name_changed_at", "previous_display_name", "previous_username",
 )
 
 # NOTE: `entity_id` is deliberately NOT here. It is the dedup key, and
@@ -317,7 +319,7 @@ def _stamp_utc_for_api(doc: dict) -> dict:
     """Mongo hands every datetime back naive-but-UTC-VALUED (motor isn't
     tz_aware); stamp UTC explicitly on the way out so a JSON client doesn't
     read the unmarked ISO string as local time."""
-    for f in ("first_seen", "last_seen", "changed_at", "avatar_changed_at",
+    for f in ("first_seen", "last_seen", "changed_at", "avatar_changed_at", "name_changed_at",
               "publish_hold_until", "rejected_at", "screenshot_at", "analysed_at"):
         v = doc.get(f)
         if isinstance(v, datetime) and v.tzinfo is None:
@@ -366,6 +368,8 @@ def _age_clause(age: str, cutoff: Optional[datetime] = None) -> dict:
         return {"$or": [
             {"first_seen": {"$gte": cutoff}},
             {"avatar_changed_at": {"$gte": cutoff}},
+            # The same pivot made with a NAME: renamed to the brand's.
+            {"name_changed_at": {"$gte": cutoff}},
         ]}
     # "old" is the complement: first_seen is outside the window (or absent)
     # AND avatar_changed_at is outside the window (or absent).
@@ -379,6 +383,11 @@ def _age_clause(age: str, cutoff: Optional[datetime] = None) -> dict:
             {"avatar_changed_at": {"$lt": cutoff}},
             {"avatar_changed_at": None},
             {"avatar_changed_at": {"$exists": False}},
+        ]},
+        {"$or": [
+            {"name_changed_at": {"$lt": cutoff}},
+            {"name_changed_at": None},
+            {"name_changed_at": {"$exists": False}},
         ]},
     ]}
 
@@ -594,7 +603,7 @@ async def save(
     existing = await coll.find_one(
         {**match, "$or": keys},
         {"_id": 1, "url": 1, "status": 1, "entity_id": 1, "analysis_attempts": 1,
-         "profile_image_url": 1, "avatar_sha": 1,
+         "profile_image_url": 1, "avatar_sha": 1, "display_name": 1, "username": 1,
          "has_logo": 1, "logo_strength": 1, "logo_source": 1, "sources": 1}
     )
 
@@ -714,6 +723,20 @@ async def save(
                     f"{platform}/{client_id}: avatar changed for {url} "
                     f"(old path …{old_img[-40:]}, new path …{new_img[-40:]})"
                 )
+
+        # --- Name / handle change detection ---
+        # The other half of the "sleeper impersonation" pivot: an account
+        # known for months, harmless, renames itself to the brand's name or
+        # handle. Recorded like an avatar change, so it is back in the New
+        # tab at once instead of buried in Old.
+        if phase == PHASE_DISCOVERY:
+            renamed = _renamed(existing, fields)
+            if renamed:
+                update["$set"]["name_changed_at"] = now
+                for prev_field, old_value in renamed.items():
+                    update["$set"][prev_field] = old_value
+                log.info(f"{platform}/{client_id}: renamed {url} "
+                         f"({', '.join(f'{k} was {v!r}' for k, v in renamed.items())})")
 
         _keep_stronger_logo(existing, fields, update, phase)
 
@@ -1022,6 +1045,76 @@ async def existing_avatar_urls(client_id: str, platform: str, urls: list[str]) -
         {"url": 1, "profile_image_url": 1},
     )
     return {doc["url"]: (doc.get("profile_image_url") or "") async for doc in cur if doc.get("url")}
+
+
+def _name_key(text: str) -> str:
+    """Letters and digits only, case-folded: an added emoji, a changed
+    capital or a stray dot is not a rename."""
+    return "".join(ch for ch in str(text).casefold() if ch.isalnum())
+
+
+def _same_name(a: str, b: str) -> bool:
+    """One search page shows a name in full, another cuts it short ("Acme
+    Corpor..."), so one being the start of the other is the same name."""
+    ka, kb = _name_key(a), _name_key(b)
+    if not ka or not kb:
+        return True
+    return ka.startswith(kb) or kb.startswith(ka)
+
+
+def _renamed(existing: dict, fields: dict) -> dict:
+    """{previous_display_name / previous_username: the OLD value} for each
+    of name and handle a repeat sweep saw change; empty when neither did.
+
+    A change only counts between two real values: a blank on either side is
+    a sweep that did not read the field, and a handle that is all digits is
+    a platform id standing in for one (`_row_fields` falls back to it), so
+    "12345" -> "brand_support" is the handle being learnt, not changed."""
+    out: dict = {}
+    old_name = str(existing.get("display_name") or "").strip()
+    new_name = str(fields.get("display_name") or "").strip()
+    if old_name and new_name and not _same_name(old_name, new_name):
+        out["previous_display_name"] = old_name
+    old_user = str(existing.get("username") or "").strip().lstrip("@").lower()
+    new_user = str(fields.get("username") or "").strip().lstrip("@").lower()
+    if (old_user and new_user and old_user != new_user
+            and not old_user.isdigit() and not new_user.isdigit()):
+        out["previous_username"] = str(existing.get("username") or "").strip()
+    return out
+
+
+async def known_identifiers(client_id: str, platform: str) -> tuple[frozenset, frozenset]:
+    """What a sweep needs to tell results this client already has from new
+    ones (platforms/scan_options.py, "the cap counts only new"):
+
+      known        every stored profile's entity id, username and URLs,
+                   normalised the way `scan_options.idents` normalises a
+                   result;
+      known_named  the same, only for profiles stored with a real name --
+                   the ones a name-recovering profile visit cannot improve.
+
+    One projected read per worker; a client holds thousands of profiles on
+    a platform at most, so this is small."""
+    from backend.platforms.scan_options import idents, normalize_url
+
+    known: set[str] = set()
+    named: set[str] = set()
+    cursor = db()[storage_scope.name(PROFILES)].find(
+        {"client_id": client_id, "platform": platform},
+        {"_id": 0, "entity_id": 1, "username": 1, "url": 1, "urls": 1,
+         "display_name": 1},
+    )
+    async for doc in cursor:
+        ids = idents({"entity_id": doc.get("entity_id"), "username": doc.get("username"),
+                      "url": doc.get("url")})
+        ids.update(normalize_url(u) for u in (doc.get("urls") or []) if u)
+        ids.discard("")
+        known |= ids
+        name = str(doc.get("display_name") or "").strip()
+        eid = str(doc.get("entity_id") or "").strip()
+        if name and name != eid and not name.isdigit():
+            named |= ids
+    return frozenset(known), frozenset(named)
 
 
 async def save_many(
@@ -1451,6 +1544,7 @@ async def find(
                 {"$or": [
                     {"$gte": ["$first_seen", new_cut]},
                     {"$gte": ["$avatar_changed_at", new_cut]},
+                    {"$gte": ["$name_changed_at", new_cut]},
                 ]},
                 "new", "old",
             ]},
@@ -1806,6 +1900,8 @@ async def ensure_indexes() -> None:
         ([("client_id", 1), ("first_seen", -1)], "client_first_seen"),
         # avatar_changed_at drives the DP-changed "promote to New" feature.
         ([("client_id", 1), ("avatar_changed_at", -1)], "client_avatar_changed_at"),
+        # name_changed_at: the same for a renamed account.
+        ([("client_id", 1), ("name_changed_at", -1)], "client_name_changed_at"),
         # validated_at drives the Validated tab's own New/Older split.
         ([("client_id", 1), ("validated_at", -1)], "client_validated_at"),
         ([("client_id", 1), ("platform", 1), ("urls", 1)], "client_platform_urls"),

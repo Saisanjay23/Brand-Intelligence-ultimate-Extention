@@ -354,7 +354,24 @@ function isProfileNew(p: DiscoveredProfile): boolean {
   const since = newBoundaryMs();
   const seenNew = !isNaN(tSeen) && tSeen >= since;
   const avatarNew = !isNaN(tAvatar) && tAvatar >= since;
-  return seenNew || avatarNew;
+  return seenNew || avatarNew || isRenamedRecent(p);
+}
+
+// True when a repeat sweep saw the account renamed since the latest run
+// began -- the same line the New/Old split uses.
+function isRenamedRecent(p: DiscoveredProfile): boolean {
+  if (!p.name_changed_at) return false;
+  const t = new Date(p.name_changed_at).getTime();
+  return !isNaN(t) && t >= newBoundaryMs();
+}
+
+function renamedTitle(p: DiscoveredProfile): string {
+  const was = [
+    p.previous_display_name ? `name was "${p.previous_display_name}"` : "",
+    p.previous_username ? `handle was @${p.previous_username}` : "",
+  ].filter(Boolean).join(", ");
+  const when = p.name_changed_at ? new Date(p.name_changed_at).toLocaleString() : "";
+  return `Renamed ${when}${was ? ` -- ${was}` : ""}`;
 }
 
 // True when the profile's display picture changed since the latest run
@@ -368,7 +385,7 @@ function isAvatarChangedRecent(p: DiscoveredProfile): boolean {
 // Table-row equivalent of the card's badge stack: a validated profile
 // found by the latest run reads "validated + new", not just "validated".
 function statusLabel(p: DiscoveredProfile): string {
-  const dpTag = isAvatarChangedRecent(p) ? " (DP changed)" : "";
+  const dpTag = (isAvatarChangedRecent(p) ? " (DP changed)" : "") + (isRenamedRecent(p) ? " (renamed)" : "");
   if (p.status === "validated") return isProfileNew(p) ? `validated + new${dpTag}` : "validated";
   return isProfileNew(p) ? `new${dpTag}` : "old";
 }
@@ -392,6 +409,9 @@ function exportRow(p: DiscoveredProfile): Record<string, unknown> {
     Type: p.entity_type || "",
     "First Seen": p.first_seen ?? "",
     "Avatar Changed": p.avatar_changed_at ?? "",
+    Renamed: p.name_changed_at ?? "",
+    "Previous Name": p.previous_display_name ?? "",
+    "Previous Handle": p.previous_username ?? "",
   };
 }
 
@@ -550,6 +570,20 @@ function ProfileCard({
               }}
             >
               <span style={{ fontSize: "10px" }}>🔄</span> DP Changed
+            </span>
+          )}
+          {isRenamedRecent(p) && (
+            <span
+              className="card-badge-top-left"
+              title={renamedTitle(p)}
+              style={{
+                position: "static",
+                background: "linear-gradient(135deg, #ff9f43 0%, #ee7b22 100%)",
+                color: "#fff",
+                boxShadow: "0 2px 6px rgba(238, 123, 34, 0.4)",
+              }}
+            >
+              Renamed
             </span>
           )}
         </div>

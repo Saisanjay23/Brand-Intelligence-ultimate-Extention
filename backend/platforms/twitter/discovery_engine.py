@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from urllib.parse import quote, urlparse
 
-from backend.platforms.scan_options import cancelled
+from backend.platforms.scan_options import cancelled, cap_prefix, cap_reached
 from backend.shared import diagnostics
 from backend.shared.tasks import spawn
 from backend.shared.pushback import (
@@ -1230,9 +1230,7 @@ class Discovery:
             nonlocal notified
             if on_progress is None:
                 return
-            users = list(by_id.values())
-            if self.a.max_results:
-                users = users[: self.a.max_results]
+            users = cap_prefix(self.a, by_id.values())
             fresh = users[notified:]
             if not fresh:
                 return
@@ -1413,7 +1411,7 @@ class Discovery:
                 if rate_limited:
                     _stop_for_pushback()
                     break
-                if self.a.max_results and len(by_id) >= self.a.max_results:
+                if cap_reached(self.a, by_id.values()):
                     out.stopped = "cap:results"
                     break
                 if self.a.max_seconds and time.time() - started >= self.a.max_seconds:
@@ -1477,7 +1475,7 @@ class Discovery:
                     # stealth/browser.py's own note), and this trims the one
                     # instance that cannot be observed rather than thinning
                     # the rhythm X actually sees.
-                    finishing = bool(self.a.max_results) and len(by_id) >= self.a.max_results
+                    finishing = cap_reached(self.a, by_id.values())
                     if not finishing:
                         await asyncio.sleep(random.uniform(1.2, 2.4))
                         if random.random() < 0.35:
@@ -1583,7 +1581,9 @@ class Discovery:
                 # with nothing here to trim it back down. The break check
                 # bounds how much MORE gets fetched; it was never what
                 # bounds what gets reported.
-                out.hits = out.hits[: self.a.max_results]
+                # Counting only new results (scan_options.cap_prefix), the
+                # trim is the same prefix the streaming above used.
+                out.hits = cap_prefix(self.a, out.hits)
         except Exception as e:
             out.stopped, out.error = "error", f"{type(e).__name__}: {e}"
             out.where = diagnostics.where(e)

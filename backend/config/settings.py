@@ -365,6 +365,22 @@ class Settings(BaseSettings):
     # This is a safety backstop for the keywords that DON'T have a fast
     # natural end, not a target duration for the ones that do.
     discovery_max_seconds: float = 900
+    # NO-MISS INCREMENTAL SWEEPS (platforms/scan_options.py, "the cap counts
+    # only new results"). People search is sorted by relevance, so a new
+    # impersonator usually ranks BELOW accounts the client already has. With
+    # the cap counting every result, those known accounts used it up and
+    # anything beneath them was never seen, run after run. Counting only
+    # results the client does not have yet sends each sweep deeper instead.
+    discovery_cap_counts_new_only: bool = True
+    # ...but never more than this many times the cap in total, so a keyword
+    # with thousands of known results still ends. The time ceiling above
+    # still applies too.
+    discovery_cap_depth_multiplier: float = 4.0
+    # Facebook visits a result's profile page when the search did not carry
+    # its name. For a profile the client already has stored with a name that
+    # visit cannot add anything, so it is skipped -- the slowest and most
+    # detectable step of a Facebook sweep.
+    discovery_skip_known_profile_visits: bool = True
     headless: bool = True
 
     # --- the Brand-Intel Chrome extension (chrome-extension/) ----------------

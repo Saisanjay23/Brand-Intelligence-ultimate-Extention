@@ -422,6 +422,13 @@ class DiscoveredProfile(BaseModel):
                     "genuinely different profile picture (asset path changed, not just "
                     "an expired CDN signature). Absent until a change is observed.",
     )
+    name_changed_at: Optional[str] = Field(
+        None,
+        description="UTC ISO timestamp of when a repeat discovery sweep saw this account "
+                    "renamed (display name or handle). Absent until a rename is observed.",
+    )
+    previous_display_name: str = ""
+    previous_username: str = ""
 
 
 class ProfileCounts(BaseModel):
@@ -501,6 +508,9 @@ def _to_profile(doc: dict) -> DiscoveredProfile:
         first_seen=iso(doc.get("first_seen")),
         last_seen=iso(doc.get("last_seen")),
         avatar_changed_at=iso(doc.get("avatar_changed_at")),
+        name_changed_at=iso(doc.get("name_changed_at")),
+        previous_display_name=doc.get("previous_display_name") or "",
+        previous_username=doc.get("previous_username") or "",
     )
 
 

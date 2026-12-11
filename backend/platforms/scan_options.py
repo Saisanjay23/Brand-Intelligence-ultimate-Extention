@@ -147,3 +147,134 @@ class DiscoveryOptions:
     # lets Stop interrupt a sweep mid-pagination instead of only being
     # noticed once the whole sweep has run its course.
     cancel: Optional[Any] = None
+
+    # NO-MISS INCREMENTAL SWEEPS -- see `cap_reached` below. `known` holds
+    # the identifiers (entity id, username, URL; lower-cased) of profiles
+    # the client already has on this platform. With `cap_counts_new` set,
+    # those do not count towards `max_results`; `max_total` bounds the
+    # sweep's whole length instead (0 = no bound beyond the time ceiling).
+    known: frozenset = frozenset()
+    cap_counts_new: bool = False
+    max_total: int = 0
+    # The subset of `known` already stored WITH A REAL NAME. An engine that
+    # visits a profile page only to recover a missing name (Facebook's
+    # resolve step) skips these: the stored name stands, because a blank
+    # field never overwrites a stored one (profile_repository.save).
+    known_named: frozenset = frozenset()
+
+
+# ------------------------------------------------- the cap counts only new
+#
+# WHY. People search on every platform is sorted by RELEVANCE, not by date.
+# A new impersonator has few followers and little activity, so it usually
+# ranks below accounts the client already has. When the cap counted every
+# result, those known accounts used it up: with a cap of 200 and 200 known
+# accounts above it, a new one at position 230 was never read -- and never
+# would be, because the known accounts stay above it on the next run too.
+# Stopping a sweep early at known results would make that worse, which is
+# why this tool never does.
+#
+# So with `cap_counts_new` the cap counts only results the client does NOT
+# have yet. A sweep reads at least as deep as it used to (never less -- a
+# known result costs no cap, so nothing a full read would find is lost) and
+# deeper wherever known accounts crowd the top, up to `max_total`.
+#
+# Every engine asks the same three questions through these helpers, so the
+# rule is one rule. With `cap_counts_new` off (or no known profiles) each
+# answers exactly what the old `len(x) >= max_results` / `x[:max_results]`
+# did.
+
+def normalize_url(url: str) -> str:
+    """A profile URL in one comparable form: https, no www., no query or
+    fragment, no trailing slash, lower-case."""
+    u = str(url or "").strip().lower()
+    if not u:
+        return ""
+    for cut in ("#", "?"):
+        u = u.split(cut, 1)[0]
+    u = u.replace("http://", "https://", 1)
+    u = u.replace("://www.", "://", 1).replace("://m.", "://", 1)
+    return u.rstrip("/")
+
+
+_IDENT_FIELDS = ("entity_id", "profile_id", "username", "handle")
+
+
+def idents(item: Any) -> set[str]:
+    """Every identifier a result (an engine's user object, a Row, a dict or
+    a bare id string) carries, normalised for matching against `known`."""
+    if isinstance(item, str):
+        v = item.strip().lower().lstrip("@")
+        return {v} if v else set()
+    get = item.get if isinstance(item, dict) else (lambda k, d=None: getattr(item, k, d))
+    out: set[str] = set()
+    for f in _IDENT_FIELDS:
+        v = get(f, None)
+        if v:
+            out.add(str(v).strip().lower().lstrip("@"))
+    url = get("url", None)
+    if url:
+        out.add(normalize_url(str(url)))
+    out.discard("")
+    return out
+
+
+def is_known(opts: Any, item: Any) -> bool:
+    """Does the client already have this result?"""
+    known = getattr(opts, "known", None)
+    return bool(known) and not idents(item).isdisjoint(known)
+
+
+def is_known_named(opts: Any, item: Any) -> bool:
+    """Is this result already stored with a real name?"""
+    named = getattr(opts, "known_named", None)
+    return bool(named) and not idents(item).isdisjoint(named)
+
+
+def _counting_new(opts: Any) -> bool:
+    return bool(getattr(opts, "cap_counts_new", False) and getattr(opts, "known", None))
+
+
+def new_count(opts: Any, items: Any) -> int:
+    """How many of `items` count towards the cap."""
+    items = list(items)
+    if not _counting_new(opts):
+        return len(items)
+    return sum(1 for it in items if not is_known(opts, it))
+
+
+def cap_reached(opts: Any, items: Any) -> bool:
+    """Has a sweep holding `items` met its result cap? False when uncapped."""
+    cap = int(getattr(opts, "max_results", 0) or 0)
+    if not cap:
+        return False
+    items = list(items)
+    if not _counting_new(opts):
+        return len(items) >= cap
+    total = int(getattr(opts, "max_total", 0) or 0)
+    return new_count(opts, items) >= cap or bool(total and len(items) >= total)
+
+
+def cap_prefix(opts: Any, items: Any) -> list:
+    """`items` trimmed to the cap, as a PREFIX in the order given -- so what a
+    sweep streamed while running is always a prefix of what it returns.
+    Counting new: cut just after the cap-th new result, and at `max_total`."""
+    items = list(items)
+    cap = int(getattr(opts, "max_results", 0) or 0)
+    if not cap:
+        return items
+    if not _counting_new(opts):
+        return items[:cap]
+    total = int(getattr(opts, "max_total", 0) or 0)
+    seen_new = 0
+    end = len(items)
+    for i, it in enumerate(items):
+        if total and i >= total:
+            end = i
+            break
+        if not is_known(opts, it):
+            seen_new += 1
+            if seen_new >= cap:
+                end = i + 1
+                break
+    return items[:end]

@@ -241,6 +241,10 @@ export interface DiscoveredProfile {
   // UTC ISO timestamp of when a repeat sweep detected a genuinely different
   // profile picture. Absent until a change is observed.
   avatar_changed_at?: string | null;
+  // The same for a rename (display name or handle), with what it was before.
+  name_changed_at?: string | null;
+  previous_display_name?: string;
+  previous_username?: string;
 }
 
 export interface DiscoveredProfilePage {

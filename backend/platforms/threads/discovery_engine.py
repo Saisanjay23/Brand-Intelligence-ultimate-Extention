@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import quote
 
-from backend.platforms.scan_options import cancelled
+from backend.platforms.scan_options import cancelled, cap_prefix, cap_reached
 from backend.shared import diagnostics
 from backend.shared.avatars import looks_like_placeholder
 from backend.shared.models.row import Row
@@ -360,7 +360,7 @@ def _finish(out, by_name: dict, keyword: str, options):
     out.hits = [user_to_row(u, keyword, source=out.source)
                 for u in out.users if u.url]
     if options.max_results:
-        out.hits = out.hits[: options.max_results]
+        out.hits = cap_prefix(options, out.hits)
     return out
 
 
@@ -489,9 +489,7 @@ class Discovery:
             nonlocal notified
             if on_progress is None:
                 return
-            users = list(by_name.values())
-            if self.a.max_results:
-                users = users[: self.a.max_results]
+            users = cap_prefix(self.a, by_name.values())
             fresh = users[notified:]
             if not fresh:
                 return
@@ -620,7 +618,7 @@ class Discovery:
                 else:
                     stable += 1
 
-                if self.a.max_results and len(by_name) >= self.a.max_results:
+                if cap_reached(self.a, by_name.values()):
                     out.stopped = "cap:results"
                     break
                 # `stable` only counts once something was read: the first
