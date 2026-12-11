@@ -1,8 +1,65 @@
 # Brand-Intel Browser Link (Chrome extension)
 
-Runs Brand Intelligence **X (Twitter), Facebook, Instagram, Threads and TikTok discovery
-and analysis** inside your own, everyday Chrome, using the logins that Chrome already has. No cookies are exported and
-no separate browser is launched.
+Open the toolbar icon to read and navigate the current page in Chrome's side panel.
+The panel works independently of the dashboard. Pairing the extension also lets
+the dashboard run **X (Twitter), Facebook, Instagram, Threads and TikTok discovery
+and analysis** in dedicated tabs using this Chrome profile's logins.
+
+## Try the page assistant
+
+1. Open `chrome://extensions`, enable **Developer mode** and choose **Load unpacked**.
+   Select this `chrome-extension` directory. For an existing installation, click **Reload**.
+2. Open a webpage and click the **Brand-Intel Browser Link** toolbar icon. The panel
+   shows the target page title and site. On a new site, click the toolbar icon
+   again if Chrome asks for page access. Internal Chrome pages are restricted.
+3. Click **Outline** or enter a command. Try `find annual report` or `scroll down`
+   on a long document. Scroll steps overlap so you can keep your place. Chrome's
+   reduced-motion setting is respected.
+
+| Command | Result |
+|---|---|
+| `outline` or `headings` | Shows up to 30 headings in document order and their levels. |
+| `links` | Lists up to 30 named links. |
+| `read` | Shows the page excerpts directly, including when the on-device model is unavailable. |
+| `find <text>` | Selects the first matching text and brings it into view. |
+| `scroll up`, `scroll down` | Moves one reading step in the pane at the center of the page. |
+| `summarize`, `ask <question>`, or a plain-language request such as “Explain the deadline” | Uses Chrome's on-device model to answer from a bounded page excerpt. Expand **Page excerpts** to check its answer. |
+| `help` | Shows the command list. |
+
+Page Q&A is an optional English-language feature. It requires a compatible
+desktop Chrome installation and device. If Chrome offers a model download,
+the panel shows **Set up on-device AI**. Start it explicitly and retry your
+question when setup finishes. **Stop** cancels the current request. Page
+commands such as Outline work without a model or a backend.
+[Chrome Prompt API and device requirements](https://developer.chrome.com/docs/ai/prompt-api)
+
+The panel reads the main document's rendered text and skips form fields and
+editable content. Each answer uses up to 60 passages totaling 5,500 characters.
+Embedded frames, shadow DOM and text drawn into a canvas are outside this
+reader's scope. Each question uses the current excerpt independently. The
+panel clears its transcript when you switch pages. It displays model output
+as text. Model answers cannot invoke browser actions.
+
+When a visible password field, one-time-code input or labeled verification
+frame has focus, the panel asks you to finish that step in the tab and retry.
+
+## Where to improve next
+
+| Current limitation | Next improvement | How to check it |
+|---|---|---|
+| A page question uses the start of one document. Evidence near the end of a long report can be missed. | Retrieve passages relevant to the question across sections and link each citation back to its position on the page. | Put the answer at the end of a long test article. Verify that the assistant finds and cites it, then try a question the article cannot answer. |
+| The panel handles one command on one tab at a time. An analyst comparing two profiles must keep track of the steps. | Let the analyst select two tabs, preview a read-only comparison, and inspect each finding beside its source. | Compare two local profile fixtures, switch tabs mid-task, then cancel. Verify that no other tab was read. |
+| Dashboard scans depend on a paired backend with debugger access and site-specific data formats. A change to a platform can invalidate an extraction. | Add versioned, sanitized page fixtures for each platform and score releases on correct results, explicit partial results, and recovery after interruption. | Include empty results, changed markup, missing fields, sign-in prompts, rate limits, and a worker disconnect. Track each outcome separately. |
+
+## Run the extension checks
+
+From the repository root, with the frontend development dependencies installed,
+run `node --test "tests/extension/*.test.cjs"` using Node 22 or newer. Browser
+tests use Playwright Chromium. To use a local Chrome for Testing installation
+for the unpacked-extension test, set `CHROME_TEST_BINARY` to its executable path.
+The tests use local pages, simulated model responses, and temporary browser profiles.
+
+## Dashboard connection
 
 This lives only in the **extension copy** of the tool
 (`Automation\Brand-Intelligence-extension`). The main tool
@@ -12,7 +69,7 @@ This lives only in the **extension copy** of the tool
 |---|---|---|
 | Folder | `Brand-Intelligence-ultimate` | `Brand-Intelligence-extension` |
 | Address | http://127.0.0.1:8000 | http://127.0.0.1:8001 |
-| Database | `brand_intelligence` | `brand_intelligence_ext` (separate, starts empty) |
+| Database | `brand_intelligence` | `brand_intelligence` (the same one: same clients and profiles) |
 | X, Facebook, Instagram, Threads and TikTok, discovery and analysis | pooled accounts, launched browser | **your Chrome, through this extension** |
 | Everything else | unchanged | unchanged (same as main tool) |
 
@@ -25,8 +82,10 @@ This lives only in the **extension copy** of the tool
    python run.py
    ```
 
-   It opens at http://127.0.0.1:8001. The main tool can keep running on 8000 at
-   the same time.
+   It opens at http://127.0.0.1:8001. **Stop the main tool (8000) first.** The
+   two share one database, and a backend that starts while the other is running
+   marks the other's scans in progress as interrupted; both would also run the
+   nightly scheduled sweep.
 
 2. **Get the pairing token** (in the same folder, in a second window):
 
@@ -43,7 +102,7 @@ This lives only in the **extension copy** of the tool
    copy.
 
 4. **Pair it:** click the extension's icon (pin it from the puzzle-piece menu if
-   it's hidden). Its options page opens. Paste the token, then click **Save and
+   it's hidden), then **Settings** in the panel. Paste the token, then click **Save and
    connect**. The page should say **Connected**, and the icon badge should say
    **ON**.
 
@@ -92,13 +151,18 @@ normal pause between profiles still does.
 
 ## Privacy and safety
 
-- It talks only to the backend on this computer (`ws://127.0.0.1:8001`).
+- Dashboard pairing accepts WebSocket addresses on `127.0.0.1` or `localhost`.
+  A previously saved remote address must be changed before the extension can connect.
 - Only a `chrome-extension://` origin holding the pairing token can connect.
   Ordinary websites can't.
-- To check you're logged in, it reads only cookie *names*. Every value is
-  replaced with `set` before it leaves Chrome, so your session tokens never
-  reach the backend, its logs or its database.
-- It only takes control of the tabs it opens itself, never your own tabs.
+- The dashboard's login check masks cookie values. For Instagram it includes
+  a hash of the account identifier so the backend can recognize the account.
+- Dashboard commands operate on dedicated worker tabs. Cleanup removes tabs
+  by their recorded tab IDs. After upgrading from 0.4, an old worker window
+  may remain open because that version recorded only its window ID.
+- The side panel operates on the active webpage when you request a command.
+  Page excerpts and model answers stay in the browser and are discarded when
+  the panel resets.
 
 ## Troubleshooting
 
@@ -221,6 +285,33 @@ Learned from how the Claude and ChatGPT browser extensions drive Chrome
   out after 10 s; a Chrome that stops pinging for 75 s gets no more work.
 * `Runtime.enable` (the classic automation tell) is never called.
 
+## Personas and a working day
+
+Each Chrome profile behaves like one person, the same way every run:
+
+- **Persona** (`backend/extension/persona.py`). Fixed habits drawn from the
+  profile's name and this computer's pairing token: typing speed and
+  rhythm, an occasional typo taken back with Backspace (the text typed is
+  always right), mouse moves timed by Fitts's law with some overshoots, a
+  wheel or a trackpad, how often it scrolls back up, and its reading pace.
+  Two profiles never share habits.
+- **Working day** (`backend/extension/rhythm.py`). Sessions of about 25
+  minutes, then a break of about 5. Lunch around 13:00. Working hours
+  09:00-21:00 local time. Each profile shifts all of these by its own
+  amount. Every tab of one profile takes the same break. A break or lunch is
+  waited out, and Stop ends the wait at once.
+- **Outside working hours, nothing runs in that profile.** The searches or
+  profiles left are reported owed, for example "your Chrome 'Profile A' is
+  resting -- outside its working hours; it starts again at 09:07". Another
+  profile still in its hours carries on. Schedule sweeps for daytime.
+- `GET /extension/status` shows each profile's state (working, break, lunch,
+  resting until ...) and the gist of its persona.
+- Settings (`backend/.env`): `EXTENSION_ACTIVE_HOURS` (blank = any time),
+  `EXTENSION_LUNCH_TIME` (blank = none), `EXTENSION_REST_DAYS` (e.g.
+  `sat,sun`), `EXTENSION_SESSION_MINUTES`, `EXTENSION_BREAK_MINUTES`, and
+  `EXTENSION_PERSONAS_ENABLED` / `EXTENSION_SESSIONS_ENABLED` to switch
+  either off.
+
 ## Setting it up on another person's computer
 
 Each person runs their OWN copy of the tool; the extension only talks to
@@ -234,6 +325,6 @@ the tool on the same computer (127.0.0.1).
 5. `python -m backend.extension.token` prints their pairing token (each
    computer has its own).
 6. In each Chrome profile they will use: `chrome://extensions` → Developer
-   mode → Load unpacked → the `chrome-extension` folder; paste the token,
+   mode → Load unpacked → the `chrome-extension` folder; open **Settings** in the panel, paste the token,
    give the profile a name, Save and connect.
 7. Log each profile into its own accounts (never the same account in two).

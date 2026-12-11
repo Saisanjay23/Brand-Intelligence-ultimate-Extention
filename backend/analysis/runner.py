@@ -77,6 +77,7 @@ from backend.shared.tasks import spawn
 from backend.stealth import levels as stealth_levels
 from backend.extension.bridge import bridge as extension_bridge, uses_extension
 from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
+from backend.extension import rhythm as chrome_rhythm
 
 log = get_logger("analysis.runner")
 
@@ -1999,6 +2000,23 @@ class AnalysisRunner:
                         size = min(run.concurrency, len(run.queue))
                         took = 0
                         daily_spent = ""
+                        resting = False
+                        if in_chrome:
+                            # THE PERSON AT THAT CHROME'S DAY (extension/
+                            # rhythm.py): a break or lunch is waited out;
+                            # outside working hours this Chrome is resting
+                            # and is handled below like a spent daily limit.
+                            try:
+                                if not await chrome_rhythm.hold(
+                                        str(session_item.get("chrome") or ""),
+                                        lambda: job.cancel.is_set() or bool(run.hard_stop),
+                                        log=log, label=label,
+                                        on_wait=lambda msg: progress.__setitem__("current_step", msg)):
+                                    break
+                            except chrome_rhythm.ChromeResting as e:
+                                daily_spent = str(e)
+                                resting = True
+                                size = 0
                         for _ in range(size):
                             try:
                                 # The analyst's Chrome keeps the account's visit
@@ -2027,10 +2045,13 @@ class AnalysisRunner:
                         if daily_spent and not took and in_chrome:
                             # No other Chrome to hand over to: stop, and the
                             # URLs left are reported owed with this reason.
-                            run.hard_stop = (f"not analysed -- your Chrome's "
-                                             f"{registry.display_name(platform_id)} account "
-                                             f"reached its daily profile-visit limit "
-                                             f"({daily_spent}); run again after the reset")
+                            run.hard_stop = (
+                                f"not analysed -- {daily_spent}"
+                                if resting
+                                else f"not analysed -- your Chrome's "
+                                     f"{registry.display_name(platform_id)} account "
+                                     f"reached its daily profile-visit limit "
+                                     f"({daily_spent}); run again after the reset")
                             log.warning(f"{label}: {daily_spent}")
                             break
                         if daily_spent and not took:

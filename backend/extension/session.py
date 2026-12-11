@@ -66,7 +66,9 @@ class ExtensionSession:
         configured = getattr(self.o, "delay", 0) or 0
         scale = (configured / BASE["between_profiles"]) if configured else 1.0
         gov = governor_for(self.platform).gap_multiplier()
-        await self.human.pause("between_profiles", scale * mult * gov)
+        # The person at this Chrome reads at their own pace (persona.py).
+        pace = getattr(self.ctx.persona, "read_pace", 1.0) or 1.0
+        await self.human.pause("between_profiles", scale * mult * gov * pace)
 
     async def rewrite_requests(self, url_parts: tuple[str, ...], rewrite) -> bool:
         """The extension's version of stealth/browser.py's rewrite_requests:

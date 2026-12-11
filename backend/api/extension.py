@@ -33,8 +33,14 @@ _HELLO_TIMEOUT_S = 10
 
 @router.get("/status")
 async def extension_status() -> dict:
-    """Whether the extension is connected, and which platforms use it."""
-    return {**bridge.status(), "platforms": sorted(extension_platforms())}
+    """Whether the extension is connected, which platforms use it, and for
+    each Chrome profile where it is in its day (working, on a break, at
+    lunch, resting until ...) and the gist of its persona."""
+    from backend.extension import rhythm
+    out = {**bridge.status(), "platforms": sorted(extension_platforms())}
+    out["chromes"] = [{**c, "day": rhythm.status(c.get("name") or "")}
+                      for c in out.get("chromes") or []]
+    return out
 
 
 @router.websocket("/ws")

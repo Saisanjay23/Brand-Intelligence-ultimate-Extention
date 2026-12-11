@@ -38,6 +38,7 @@ from typing import Any, Callable, Optional
 
 from backend.shared.logging import get_logger
 from backend.extension.bridge import Bridge, ExtensionError, ExtensionTimeout, bridge as default_bridge
+from backend.extension.persona import Persona, baseline as persona_baseline, for_chrome as persona_for, typo_for
 
 _NO_ARG = object()
 
@@ -154,7 +155,8 @@ class ElementBox:
 
     async def click(self) -> None:
         b = self._box
-        await self._page.mouse.click(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+        await self._page.mouse.click(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2,
+                                     target_width=min(b["width"], b["height"]) or 40.0)
 
 
 # Finds the elements a Locator means, in page order, and says which are
@@ -224,7 +226,7 @@ class Locator:
                     f"no visible element for {self._kind} {self._text!r} within {timeout:.0f}ms")
             await asyncio.sleep(0.25)
         await self._page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2,
-                                     delay=40)
+                                     delay=40, target_width=min(box["width"], box["height"]))
 
 
 # ---------------------------------------------------------------- human input
@@ -251,12 +253,19 @@ class Mouse:
     """Playwright's `page.mouse`, moving like a hand: curved paths that ease
     in and out, wheel scrolling in notches, clicks with a real hold. The
     cursor's position belongs to the TAB and survives page changes in it
-    (see ExtensionContext's tab reuse), as a real cursor does."""
+    (see ExtensionContext's tab reuse), as a real cursor does.
+
+    HOW is the persona's (persona.py): how long a move takes (Fitts's law),
+    whether it overshoots, wheel or trackpad, how long the button is held."""
 
     def __init__(self, page: "ExtensionPage") -> None:
         self._page = page
         self.x: Optional[float] = None
         self.y: Optional[float] = None
+
+    @property
+    def _p(self) -> Persona:
+        return getattr(self._page, "persona", None) or persona_baseline()
 
     def _size(self) -> tuple[float, float]:
         vp = getattr(self._page, "viewport_size", None) or {}
@@ -271,21 +280,45 @@ class Mouse:
             self.y = random.uniform(0.3, 0.65) * h
             await self._page._call("mouse", type="mouseMoved", x=self.x, y=self.y)
 
-    async def move(self, x: float, y: float, steps: int = 1) -> None:
-        """To (x, y) along a curve, eased, at a hand's pace. `steps` (the
-        Playwright argument) is a floor: a long way gets more points."""
+    async def move(self, x: float, y: float, steps: int = 1, target_width: float = 40.0) -> None:
+        """To (x, y) along a curve, eased, at this persona's pace. `steps`
+        (the Playwright argument) is a floor on the number of points.
+
+        The time a move takes follows Fitts's law -- a + b*log2(D/W + 1) --
+        so a long move to a small target is slower than a short one to a big
+        target, as a hand's is. Some long moves overshoot a little and come
+        back, as a hand's do."""
         await self._place()
         x0, y0 = float(self.x), float(self.y)
         dist = math.hypot(x - x0, y - y0)
         if dist < 2:
             self.x, self.y = float(x), float(y)
             return
-        n = max(int(steps or 1), min(40, max(6, int(dist / 28))))
+        p = self._p
+        if dist > 150 and random.random() < p.overshoot_rate:
+            past = random.uniform(0.03, 0.08)
+            ox = x + (x - x0) * past + random.uniform(-4, 4)
+            oy = y + (y - y0) * past + random.uniform(-4, 4)
+            await self._path(x0, y0, ox, oy, steps, target_width * 3)
+            await asyncio.sleep(random.uniform(0.05, 0.16))
+            await self._path(ox, oy, x, y, 1, target_width)
+        else:
+            await self._path(x0, y0, x, y, steps, target_width)
+        self.x, self.y = float(x), float(y)
+
+    async def _path(self, x0: float, y0: float, x: float, y: float,
+                    steps: int, target_width: float) -> None:
+        p = self._p
+        dist = math.hypot(x - x0, y - y0)
+        seconds = p.fitts_a_s + p.fitts_b_s * math.log2(dist / max(4.0, target_width) + 1)
+        seconds *= random.uniform(0.85, 1.15)
+        n = max(int(steps or 1), min(45, max(6, int(seconds * p.move_hz))))
         bend = min(120.0, dist * 0.3)
         c1x = x0 + (x - x0) * random.uniform(0.15, 0.4) + random.uniform(-bend, bend)
         c1y = y0 + (y - y0) * random.uniform(0.15, 0.4) + random.uniform(-bend, bend)
         c2x = x0 + (x - x0) * random.uniform(0.6, 0.85) + random.uniform(-bend, bend) * 0.5
         c2y = y0 + (y - y0) * random.uniform(0.6, 0.85) + random.uniform(-bend, bend) * 0.5
+        tick = seconds / n
         for i in range(1, n + 1):
             t = i / n
             e = t * t * (3 - 2 * t)                 # ease in and out
@@ -293,9 +326,10 @@ class Mouse:
             if i < n:
                 px += random.uniform(-0.8, 0.8)
                 py += random.uniform(-0.8, 0.8)
+            else:
+                px, py = x, y
             await self._page._call("mouse", type="mouseMoved", x=round(px, 1), y=round(py, 1))
-            await asyncio.sleep(random.uniform(0.006, 0.018))
-        self.x, self.y = float(x), float(y)
+            await asyncio.sleep(tick * random.uniform(0.75, 1.25))
 
     async def wander(self) -> None:
         """A small idle drift, the way a resting hand moves the cursor."""
@@ -303,32 +337,77 @@ class Mouse:
         w, h = self._size()
         tx = min(w - 20, max(20, float(self.x) + random.uniform(-180, 180)))
         ty = min(h - 20, max(20, float(self.y) + random.uniform(-120, 120)))
-        await self.move(tx, ty)
+        await self.move(tx, ty, target_width=120)
 
     async def wheel(self, delta_x: float, delta_y: float) -> None:
-        """A scroll of about (delta_x, delta_y) px, sent as a wheel sends it:
-        ~100 px notches in quick flicks of 2-5, a short rest between flicks,
-        with the cursor over the content."""
+        """A scroll of about (delta_x, delta_y) px, with the cursor over the
+        content, sent the way this persona's device sends it: a WHEEL in
+        ~100 px notches, in quick flicks with a short rest between; a
+        TRACKPAD in bursts of small deltas that ease out. Now and then the
+        reader scrolls back up to look again, and then on down -- the net
+        distance is the one asked for."""
         await self._place()
         w, h = self._size()
         if not (40 <= float(self.x) <= w - 40 and 60 <= float(self.y) <= h - 40):
-            await self.move(random.uniform(0.35, 0.65) * w, random.uniform(0.35, 0.6) * h)
+            await self.move(random.uniform(0.35, 0.65) * w, random.uniform(0.35, 0.6) * h,
+                            target_width=300)
+        p = self._p
         for axis, total in (("deltaY", delta_y), ("deltaX", delta_x)):
             if not total:
                 continue
-            notches = max(1, round(abs(total) / _NOTCH))
-            sign = 1 if total > 0 else -1
-            flick = random.randint(2, 5)
-            for i in range(notches):
+            await self._scroll(axis, total)
+            if axis == "deltaY" and total >= 300 and random.random() < p.scroll_back_rate:
+                back = _NOTCH * random.randint(1, 2)
+                await asyncio.sleep(random.uniform(0.2, 0.6))
+                await self._scroll(axis, -back)
+                await asyncio.sleep(random.uniform(0.4, 1.2))   # reading it again
+                await self._scroll(axis, back)
+
+    async def _scroll(self, axis: str, total: float) -> None:
+        if self._p.scroll_device == "trackpad":
+            await self._swipe(axis, total)
+        else:
+            await self._notches(axis, total)
+
+    async def _notches(self, axis: str, total: float) -> None:
+        lo, hi = self._p.flick_notches
+        notches = max(1, round(abs(total) / _NOTCH))
+        sign = 1 if total > 0 else -1
+        flick = random.randint(lo, hi)
+        for i in range(notches):
+            params = {"deltaX": 0, "deltaY": 0}
+            params[axis] = sign * _NOTCH
+            await self._page._call("mouse", type="mouseWheel", x=self.x, y=self.y, **params)
+            flick -= 1
+            if flick <= 0 and i < notches - 1:
+                await asyncio.sleep(random.uniform(0.12, 0.38))
+                flick = random.randint(lo, hi)
+            else:
+                await asyncio.sleep(random.uniform(0.018, 0.055))
+
+    async def _swipe(self, axis: str, total: float) -> None:
+        """Trackpad: each swipe is a burst of small deltas, ~60 per second,
+        largest first and easing out (the momentum tail); a pause between
+        swipes. The deltas add up to `total` exactly."""
+        sign = 1 if total > 0 else -1
+        remaining = int(round(abs(total)))
+        while remaining > 0:
+            swipe = min(remaining, int(random.uniform(180, 520)))
+            if remaining - swipe < 60:
+                swipe = remaining
+            n = random.randint(10, 22)
+            weights = [(1 - i / n) ** 1.6 + 0.04 for i in range(n)]
+            scale = swipe / sum(weights)
+            deltas = [max(1, int(wt * scale)) for wt in weights]
+            deltas[0] += swipe - sum(deltas)        # exact total
+            for d in deltas:
                 params = {"deltaX": 0, "deltaY": 0}
-                params[axis] = sign * _NOTCH
+                params[axis] = sign * d
                 await self._page._call("mouse", type="mouseWheel", x=self.x, y=self.y, **params)
-                flick -= 1
-                if flick <= 0 and i < notches - 1:
-                    await asyncio.sleep(random.uniform(0.12, 0.38))
-                    flick = random.randint(2, 5)
-                else:
-                    await asyncio.sleep(random.uniform(0.018, 0.055))
+                await asyncio.sleep(random.uniform(0.012, 0.02))
+            remaining -= swipe
+            if remaining > 0:
+                await asyncio.sleep(random.uniform(0.15, 0.55))
 
     async def down(self, button: str = "left", click_count: int = 1) -> None:
         await self._place()
@@ -340,33 +419,52 @@ class Mouse:
         await self._page._call("mouse", type="mouseReleased", x=self.x, y=self.y,
                                button=button, clickCount=click_count)
 
-    async def click(self, x: float, y: float, button: str = "left", delay: float = 0) -> None:
+    async def click(self, x: float, y: float, button: str = "left", delay: float = 0,
+                    target_width: float = 40.0) -> None:
         # Not dead centre: a person lands a few pixels off.
-        await self.move(x + random.uniform(-3, 3), y + random.uniform(-2, 2))
-        await asyncio.sleep(random.uniform(0.04, 0.14))
+        p = self._p
+        spread = min(p.landing_px, max(1.0, target_width / 4))
+        await self.move(x + random.uniform(-spread, spread),
+                        y + random.uniform(-spread * 0.7, spread * 0.7),
+                        target_width=target_width)
+        await asyncio.sleep(random.uniform(*p.pre_click_s))
         await self.down(button)
-        await asyncio.sleep((delay / 1000) if delay else random.uniform(0.055, 0.13))
+        await asyncio.sleep((delay / 1000) if delay else random.uniform(*p.click_hold_s))
         await self.up(button)
 
 
 class Keyboard:
     """Playwright's `page.keyboard`. With no `delay` asked for, keys go in at
-    a typist's uneven pace (and a little slower after a space) rather than
-    all in the same instant."""
+    this persona's uneven pace (a little slower after a space), and now and
+    then a letter's neighbour goes in first and is taken back with Backspace,
+    as a typist's does. The text that ends up in the box is always `text`."""
 
     def __init__(self, page: "ExtensionPage") -> None:
         self._page = page
 
+    @property
+    def _p(self) -> Persona:
+        return getattr(self._page, "persona", None) or persona_baseline()
+
+    def _gap(self, ch: str) -> float:
+        p = self._p
+        gap = random.lognormvariate(math.log(p.key_gap_s), p.key_sigma)
+        if ch == " ":
+            gap += random.uniform(0.02, p.space_pause_s)
+        return min(0.45, gap)
+
     async def type(self, text: str, delay: float = 0) -> None:
-        for ch in text or "":
+        p = self._p
+        for i, ch in enumerate(text or ""):
+            if not delay and i and random.random() < p.typo_rate:
+                wrong = typo_for(ch, random)
+                if wrong:
+                    await self._page._call("key", text=wrong)
+                    await asyncio.sleep(random.uniform(0.18, 0.5))   # noticing it
+                    await self._page._call("key", key="Backspace")
+                    await asyncio.sleep(self._gap(ch))
             await self._page._call("key", text=ch)
-            if delay:
-                await asyncio.sleep(delay / 1000)
-            else:
-                gap = random.lognormvariate(math.log(0.11), 0.35)
-                if ch == " ":
-                    gap += random.uniform(0.03, 0.12)
-                await asyncio.sleep(min(0.45, gap))
+            await asyncio.sleep((delay / 1000) if delay else self._gap(ch))
 
     async def press(self, key: str, delay: float = 0) -> None:
         await self._page._call("key", key=key)
@@ -436,6 +534,11 @@ class ExtensionPage:
         if self._closed:
             raise ExtensionError(f"the Chrome tab is closed ({self._close_reason})")
         return await self.context.bridge.call(cmd, timeout=timeout, tabId=self.tab_id, **params)
+
+    @property
+    def persona(self) -> Optional[Persona]:
+        """The habits of the person at this tab's Chrome (persona.py)."""
+        return getattr(self.context, "persona", None)
 
     @property
     def url(self) -> str:
@@ -601,6 +704,9 @@ class ExtensionContext:
     def __init__(self, platform_id: str = "", bridge: Optional[Bridge] = None) -> None:
         self.platform_id = platform_id
         self.bridge = bridge or default_bridge
+        # The habits of the person at this Chrome (persona.py): every page
+        # in it moves, scrolls and types the same way.
+        self.persona: Persona = persona_for(getattr(self.bridge, "name", "") or "")
         self.pages: list[ExtensionPage] = []
         # (tab id, url it is on, its cursor, its viewport) of finished pages.
         self._idle: list[tuple[int, str, tuple, Optional[dict]]] = []

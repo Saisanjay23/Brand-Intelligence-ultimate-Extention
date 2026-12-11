@@ -14,6 +14,7 @@ import asyncio
 import pytest
 
 from backend.extension.bridge import Bridge
+from backend.extension import persona
 from backend.extension.page import ExtensionContext
 from backend.tests.test_chrome_extension import FakeExtension
 
@@ -52,6 +53,9 @@ async def _page():
     ext = Recorder(b)
     await ext.connect()
     ctx = ExtensionContext("twitter", b)
+    # The middle-of-the-range habits, so counts here do not depend on which
+    # persona this machine's token happens to give an unnamed Chrome.
+    ctx.persona = persona.baseline()
     page = await ctx.new_page()
     page.viewport_size = {"width": 1280, "height": 800}
     return ext, ctx, page

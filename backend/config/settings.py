@@ -388,6 +388,26 @@ class Settings(BaseSettings):
     # read a response body) may take before it counts as failed. Page loads
     # carry their own timeout from the engine.
     extension_call_timeout_sec: float = 60.0
+    # PERSONAS (backend/extension/persona.py): each Chrome profile types,
+    # moves the mouse, scrolls and reads with habits of its own that stay
+    # the same run after run. false = every profile gets the same baseline.
+    extension_personas_enabled: bool = True
+    # SESSIONS (backend/extension/rhythm.py): each Chrome profile works in
+    # sessions with breaks, takes lunch, and keeps working hours. Each
+    # profile shifts the hours, lunch and lengths below by its own persona
+    # (up to about 45 minutes), so two profiles never move in step.
+    extension_sessions_enabled: bool = True
+    # Local time, "HH:MM-HH:MM". Outside it a profile does no work: what is
+    # left is reported owed, "resting until 09:14", like a daily limit.
+    # Blank = any time of day.
+    extension_active_hours: str = "09:00-21:00"
+    # Local time a lunch break of ~25-55 min starts. Blank = none.
+    extension_lunch_time: str = "13:00"
+    # Days with no work at all, e.g. "sat,sun". Blank = none.
+    extension_rest_days: str = ""
+    # Median length of one working session, then of the break after it.
+    extension_session_minutes: float = 25.0
+    extension_break_minutes: float = 5.0
 
     # --- memory headroom before a browser starts ---------------------------
     # A browser worker is ~1.1 GB with a page open and ~1.6 GB with three tabs

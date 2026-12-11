@@ -63,6 +63,17 @@ def _extension_mode_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _chrome_sessions_off(monkeypatch):
+    """Working hours, breaks and lunch (extension/rhythm.py) depend on the
+    clock, so a test run at 23:00 would find every Chrome resting. Off for
+    every test; test_chrome_extension_rhythm.py turns them on with a fake
+    clock."""
+    from backend.extension import rhythm
+    monkeypatch.setattr(settings, "extension_sessions_enabled", False)
+    rhythm.reset()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_pushback_governors(monkeypatch):
     """Every test starts with healthy pacing governors.
 

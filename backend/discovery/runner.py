@@ -44,6 +44,7 @@ from backend.extension.bridge import bridge as extension_bridge
 from backend.extension.bridge import uses_extension
 from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
 from backend.extension.session import ExtensionSession
+from backend.extension import rhythm as chrome_rhythm
 from backend.database import storage_scope
 from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import discovery_job_repository as receipts
@@ -3141,11 +3142,25 @@ class DiscoveryRunner:
                         # -- and off a vendor-served platform, where no
                         # account of ours does the search.
                         try:
-                            took_slot = (not (job.cancel.is_set() or run.hard_stop)) if (vendor or in_chrome) else (
-                                await account_budget.hold(
+                            if vendor:
+                                took_slot = not (job.cancel.is_set() or run.hard_stop)
+                            elif in_chrome:
+                                # THE PERSON AT THAT CHROME'S DAY (extension/
+                                # rhythm.py): waits out a break or lunch that
+                                # is due, raises ChromeResting -- a kind of
+                                # DailyLimitReached, handled below -- outside
+                                # their working hours.
+                                took_slot = await chrome_rhythm.hold(
+                                    str(session_item.get("chrome") or ""),
+                                    lambda: job.cancel.is_set() or bool(run.hard_stop),
+                                    log=log, label=label,
+                                    on_wait=lambda msg: prog.note_worker(
+                                        worker_index, account=label, step=msg))
+                            else:
+                                took_slot = await account_budget.hold(
                                     platform_id, session_item, account_budget.SEARCH,
                                     lambda: job.cancel.is_set() or run.hard_stop,
-                                    log=log, label=label))
+                                    log=log, label=label)
                         except account_budget.DailyLimitReached as e:
                             # THIS ACCOUNT IS DONE FOR THE DAY, NOT BROKEN.
                             # Rested until the reset so the next claim round
