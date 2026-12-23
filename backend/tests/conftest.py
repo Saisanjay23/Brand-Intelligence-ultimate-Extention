@@ -63,6 +63,16 @@ def _extension_mode_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_chrome_leases(tmp_path):
+    """Every test starts with no Chrome profile leased and no client homes,
+    kept in a temporary file -- never this machine's session/chrome_homes.json."""
+    from backend.extension.leases import chrome_leases
+    chrome_leases.__init__(homes_path=tmp_path / "chrome_homes.json")
+    yield
+    chrome_leases.__init__(homes_path=tmp_path / "chrome_homes.json")
+
+
+@pytest.fixture(autouse=True)
 def _no_known_profiles(monkeypatch):
     """A discovery worker reads the client's stored profiles before it
     sweeps (profile_repository.known_identifiers, for the no-miss cap). No

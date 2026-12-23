@@ -33,7 +33,9 @@ class Settings(BaseSettings):
 
     # server
     host: str = "127.0.0.1"
-    port: int = 8000
+    # The extension copy serves on 8001 (the main tool keeps 8000), and the
+    # Chrome extension connects to ws://127.0.0.1:8001 unless told otherwise.
+    port: int = 8001
 
     # The Scheduler's org-wide default timezone -- what a NEW schedule
     # starts as before an analyst has picked one, and what a stored
@@ -386,15 +388,17 @@ class Settings(BaseSettings):
     # --- the Brand-Intel Chrome extension (chrome-extension/) ----------------
     # Platforms whose DISCOVERY runs inside the analyst's own, everyday Chrome
     # through the extension instead of in a browser this tool launches. Comma
-    # list of platform ids, e.g. "twitter". Empty = off: every platform keeps
-    # its pooled accounts and launched browser exactly as before.
+    # list of platform ids. This repository IS the extension copy, so a fresh
+    # clone with no .env routes all five through the extension. Set it blank
+    # (BROWSER_EXTENSION_PLATFORMS=) to give every platform back its pooled
+    # accounts and launched browser.
     #
     # In extension mode no pooled account is claimed: the search runs as
     # whoever that Chrome is logged in as. One Chrome = one login per
     # platform, so the platform gets ONE worker. If the extension is not
     # connected the platform is SKIPPED with that reason -- never swept as
     # "nothing found".
-    browser_extension_platforms: str = ""
+    browser_extension_platforms: str = "twitter,facebook,instagram,threads,tiktok"
     # Shared secret the extension must present to connect. Blank = generate
     # one on first use and keep it in session/extension_token.txt (printed by
     # `python -m backend.extension.token`). Paste it into the extension's
@@ -404,6 +408,12 @@ class Settings(BaseSettings):
     # read a response body) may take before it counts as failed. Page loads
     # carry their own timeout from the engine.
     extension_call_timeout_sec: float = 60.0
+    # ONE CHROME PROFILE PER CLIENT (backend/extension/leases.py). How long a
+    # client's sweep waits for a profile to come free when the one it was
+    # using is logged out of a platform and every other profile is busy with
+    # another client. Past this the keywords left are recorded owed (the
+    # Scheduler's gap-closing lap comes back for them).
+    extension_chrome_wait_minutes: float = 45.0
     # PERSONAS (backend/extension/persona.py): each Chrome profile types,
     # moves the mouse, scrolls and reads with habits of its own that stay
     # the same run after run. false = every profile gets the same baseline.
@@ -585,6 +595,12 @@ class Settings(BaseSettings):
     # a client skipped for want of keywords or a session touched no account and
     # costs no rest. 0 turns the rest off. Was a fixed 60 before it was a setting.
     scheduler_client_gap_seconds: float = 180.0
+    # How many clients the Scheduler sweeps at once. 0 (default) = one per
+    # connected Chrome profile when platforms run through the Chrome
+    # extension, else 1. Each client leads with its own profile (see
+    # backend/extension/leases.py); pooled-account platforms still serve one
+    # client at a time. 1 = strictly one client after another, as before.
+    scheduler_parallel_clients: int = 0
     # Let an analysis batch ask the platform whether a profile URL still
     # exists before a browser worker is given it. Only a 404/410 from a
     # platform that reliably serves one settles the row; every other answer
@@ -602,7 +618,9 @@ class Settings(BaseSettings):
         default_factory=lambda: [
             "http://localhost:5173",   # Vite dev server
             "http://localhost:4173",   # Vite preview
-            "http://localhost:8000",   # same-origin (bundled dist)
+            "http://localhost:8001",   # same-origin (bundled dist, extension copy)
+            "http://127.0.0.1:8001",
+            "http://localhost:8000",   # the main tool's port
             "http://127.0.0.1:8000",
         ]
     )

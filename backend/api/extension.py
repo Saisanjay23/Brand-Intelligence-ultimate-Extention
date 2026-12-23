@@ -1,7 +1,10 @@
 """Where the Brand-Intel Chrome extension connects (see backend/extension/).
 
     WS  /extension/ws       one live connection per Chrome profile
-    GET /extension/status   which Chromes are connected (never the token)
+    GET /extension/status   which Chromes are connected (never the token),
+                            which client each one is working for, and
+                            each client's home profile
+    PUT /extension/homes/{client_id}   pin a client to a profile ("" = pick again)
 
 WHO MAY CONNECT. The connection drives the analyst's logged-in Chrome, so
 two checks, both required:
@@ -19,8 +22,10 @@ import asyncio
 import json
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
 
 from backend.extension.bridge import bridge, extension_platforms
+from backend.extension.leases import chrome_leases
 from backend.extension.token import token_matches
 from backend.shared.logging import get_logger
 
@@ -40,7 +45,21 @@ async def extension_status() -> dict:
     out = {**bridge.status(), "platforms": sorted(extension_platforms())}
     out["chromes"] = [{**c, "day": rhythm.status(c.get("name") or "")}
                       for c in out.get("chromes") or []]
+    out.update(chrome_leases.status())
     return out
+
+
+class HomeBody(BaseModel):
+    chrome: str = Field("", max_length=40)
+
+
+@router.put("/homes/{client_id}")
+async def set_home(client_id: str, body: HomeBody) -> dict:
+    """Pin this client to one Chrome profile (its name as the extension's
+    Settings give it), or send an empty name to let the next sweep pick the
+    least-busy profile again."""
+    chrome_leases.set_home(client_id, body.chrome.strip())
+    return {"client_id": client_id, "chrome": chrome_leases.homes().get(client_id, "")}
 
 
 @router.websocket("/ws")

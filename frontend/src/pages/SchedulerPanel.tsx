@@ -494,7 +494,7 @@ export function SchedulerPanel({ platforms }: { platforms: PlatformState[] }) {
                   key={entry.client_id}
                   entry={entry}
                   index={i}
-                  isCurrent={state.currentId === entry.client_id}
+                  isCurrent={state.currentIds.includes(entry.client_id)}
                   stopping={state.stopping}
                   now={now}
                   onDrop={onQueueDrop}

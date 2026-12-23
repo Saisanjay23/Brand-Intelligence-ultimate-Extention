@@ -7,13 +7,13 @@ Brand Intelligence -- the only file you need to run.
     python run.py --check        verify prerequisites, print status, exit
     python run.py --dev          serve the UI from Vite instead, hot-reloaded
     python run.py --build        force a UI rebuild first
-    python run.py --port 9000    serve somewhere else
+    python run.py --port 9000    serve somewhere else (default: PORT, else 8001)
 
 First run does the whole install by itself. After that `python run.py` just
 starts the server.
 
 ONE PORT, ONE URL. The API and the UI are the same server: backend/main.py
-mounts the built `frontend/dist` at `/`, so http://127.0.0.1:8000 IS the
+mounts the built `frontend/dist` at `/`, so http://127.0.0.1:8001 IS the
 app -- no second process, no separate frontend port to remember. The
 browser is opened for you once the port actually answers.
 
@@ -271,6 +271,45 @@ def setup(force: bool = False) -> bool:
     return ok
 
 
+def default_port() -> int:
+    """PORT from the environment or .env, else 8001 (the extension copy's port,
+    and the address the Chrome extension connects to out of the box).
+
+    Read through the app's settings so a PORT in .env counts, not only one in
+    the process environment; before --setup those cannot load, hence the
+    fallback."""
+    try:
+        from backend.config.settings import settings
+
+        return int(settings.port)
+    except Exception:
+        return int(os.environ.get("PORT") or 8001)
+
+
+def extension_hint(port: int) -> list[str]:
+    """How to connect the Chrome extension, or nothing when it is switched off."""
+    try:
+        from backend.extension.bridge import extension_platforms
+
+        platforms = sorted(extension_platforms())
+    except Exception:
+        return []
+    if not platforms:
+        return []
+    lines = [
+        f"  Chrome extension   -> runs {', '.join(platforms)} in your Chrome",
+        "                        chrome://extensions > Developer mode > Load unpacked >",
+        f"                        {ROOT / 'chrome-extension'}",
+        "  pairing token      -> python -m backend.extension.token  (paste it in the",
+        "                        extension's Settings, then Save and connect)",
+    ]
+    if port != 8001:
+        lines.append(
+            f"  extension address  -> ws://127.0.0.1:{port}/extension/ws  (enter it in the "
+            "extension's Settings: it uses 8001 unless told otherwise)")
+    return lines
+
+
 # ─────────────────────────────────── check ────────────────────────────────── #
 
 
@@ -322,6 +361,15 @@ def _report_machine() -> None:
         )
     else:
         say(OK, "session folder", "not inside a cloud-synced folder")
+
+    from backend.extension.bridge import extension_platforms
+
+    if platforms := sorted(extension_platforms()):
+        say(OK, "chrome extension",
+            f"{', '.join(platforms)} run in your Chrome on port {settings.port}; load "
+            "chrome-extension/ unpacked and pair it with `python -m backend.extension.token`")
+    else:
+        say(WARN, "chrome extension", "off (BROWSER_EXTENSION_PLATFORMS is empty)")
 
 
 def check() -> bool:
@@ -402,8 +450,9 @@ def main() -> None:
         help="restart the API when code changes "
              "(WINDOWS: breaks all browser scraping -- see the warning it prints)",
     )
-    # extension copy: 8001, so it can run beside the main tool on 8000
-    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8001)))
+    # extension copy: 8001 by default, so it can run beside the main tool on
+    # 8000. Resolved after setup (default_port), so a PORT in .env counts.
+    ap.add_argument("--port", type=int, default=None)
     a = ap.parse_args()
 
     if a.setup:
@@ -444,6 +493,9 @@ def main() -> None:
         print("starting Vite on :5173 (hot reload)")
         vite = subprocess.Popen([npm(), "run", "dev"], cwd=FRONTEND)
 
+    if a.port is None:
+        a.port = default_port()
+
     try:
         import uvicorn
 
@@ -456,7 +508,10 @@ def main() -> None:
         print(f"\n  Brand Intelligence -> {url}")
         if a.dev:
             print(f"  API                -> {api}")
-        print(f"  API docs           -> {api}/docs\n")
+        print(f"  API docs           -> {api}/docs")
+        for line in extension_hint(a.port):
+            print(line)
+        print()
 
         # --reload on Windows runs the app in a supervised child whose event
         # loop cannot spawn subprocesses, and Playwright needs one for its

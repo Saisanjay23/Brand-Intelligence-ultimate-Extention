@@ -75,12 +75,16 @@ This lives only in the **extension copy** of the tool
 
 ## One-time setup
 
-1. **Start the extension copy** (the first run installs what it needs):
+1. **Start the extension copy** (the first run installs what it needs). In the
+   folder you cloned it into:
 
    ```powershell
-   cd "$env:USERPROFILE\OneDrive - CYFIRMA INDIA PRIVATE LIMITED\Automation\Brand-Intelligence-extension"
    python run.py
    ```
+
+   No `.env` is needed: out of the box it serves on port 8001 and routes X,
+   Facebook, Instagram, Threads and TikTok through this extension. The startup
+   banner repeats steps 2 to 4 with this computer's folder path.
 
    It opens at http://127.0.0.1:8001. **Stop the main tool (8000) first.** The
    two share one database, and a backend that starts while the other is running
@@ -266,6 +270,49 @@ How it behaves:
 - Don't log the same fake account into two profiles: the platform would see
   one account on two devices at once -- exactly what this is meant to avoid.
 
+## One Chrome profile per client, clients side by side
+
+With 4 or 5 Chrome profiles connected, each profile works for **one client
+at a time** and the Scheduler sweeps **one client per profile at once**.
+
+- **Home profile.** The first time a client is swept it gets a home
+  profile: the one with the fewest clients so far. It keeps that home, so
+  the same account keeps searching the same client run after run. The
+  homes are saved in `session/chrome_homes.json`. To move a client, call
+  `PUT /extension/homes/<client_id>` with `{"chrome": "Profile B"}`
+  (`{"chrome": ""}` lets the next sweep pick again).
+- **Never two clients in one profile.** A sweep takes its home when that is
+  free, else any free profile. A profile another client is working in is
+  never taken.
+- **A lone client still finishes fast.** When only one client is running,
+  it also borrows every idle profile. The moment another client needs one,
+  the borrowed profile finishes the keyword in its hands and moves over.
+  The keywords left stay with the first client's own profile, so none is
+  skipped.
+- **Logged out? Another profile takes over.** If a profile is logged out of
+  a platform (or challenged or rate-limited there), that platform's
+  keywords go to another profile that is still logged in. If every other
+  profile is busy with another client, the sweep waits for one to come free
+  (`EXTENSION_CHROME_WAIT_MINUTES`, default 45) instead of giving up.
+- **Nothing is missed.** Whatever still could not be searched is recorded
+  as owed, by keyword, and the Scheduler's gap-closing lap comes back for it
+  at the end of the run. That lap also runs one client per profile.
+- **Pooled platforms keep their pace.** YouTube, Telegram and any platform
+  not running through the extension still serve one client at a time,
+  whatever the Chrome profiles are doing.
+- **Pace per profile.** After each client, a profile rests
+  (`SCHEDULER_CLIENT_GAP_SECONDS`) before its next client, exactly as the
+  one-at-a-time Scheduler did, and keeps its own working day and persona.
+
+`GET /extension/status` shows which client each profile is working for
+(`leases`, with `borrowed: true` for a borrowed one) and every client's home
+(`homes`). Set `SCHEDULER_PARALLEL_CLIENTS=1` in `.env` to go back to
+one client after another.
+
+For bot detection, the rules from the section above still hold: each
+profile is logged in to its own accounts (never the same account in two
+profiles), and keep each profile's window open.
+
 ## Human-like input and robustness (0.4.0)
 
 Learned from how the Claude and ChatGPT browser extensions drive Chrome
@@ -315,16 +362,26 @@ Each Chrome profile behaves like one person, the same way every run:
 ## Setting it up on another person's computer
 
 Each person runs their OWN copy of the tool; the extension only talks to
-the tool on the same computer (127.0.0.1).
+the tool on the same computer (127.0.0.1). Nothing in the repository depends
+on a user name, drive or folder: clone it anywhere.
+
+Needs Python 3.11+, Node.js 20+, Google Chrome and MongoDB on
+`mongodb://localhost:27017` (or set `MONGO_URI` in `.env`).
 
 1. Get the code: `git clone https://github.com/Saisanjay23/Brand-Intelligence-ultimate-Extention.git`
+   (keep it outside OneDrive if you can: `--check` explains why).
 2. `python run.py --check`, then `python run.py --setup` (installs everything, builds the dashboard).
-3. Copy `backend/.env.example` to `backend/.env`. Set `MONGO_URI` to their
-   database, and uncomment the three Chrome-extension lines at the bottom.
-4. `python run.py` -- the dashboard is on http://127.0.0.1:8001.
-5. `python -m backend.extension.token` prints their pairing token (each
-   computer has its own).
-6. In each Chrome profile they will use: `chrome://extensions` → Developer
+3. `python run.py` -- the dashboard is on http://127.0.0.1:8001. No `.env`
+   is required; copy `backend/.env.example` to `.env` only to change a
+   setting, such as `MONGO_URI`.
+4. `python -m backend.extension.token` prints their pairing token (each
+   computer makes its own on first use).
+5. In each Chrome profile they will use: `chrome://extensions` → Developer
    mode → Load unpacked → the `chrome-extension` folder; open **Settings** in the panel, paste the token,
-   give the profile a name, Save and connect.
-7. Log each profile into its own accounts (never the same account in two).
+   give the profile a name, Save and connect. Leave the address empty (it
+   means `ws://127.0.0.1:8001/extension/ws`) unless they started the tool
+   with another `--port`.
+6. Log each profile into its own accounts (never the same account in two).
+
+To turn the extension off and use pooled accounts for every platform, set
+`BROWSER_EXTENSION_PLATFORMS=` (empty) in `.env`.

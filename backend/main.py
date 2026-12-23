@@ -1,6 +1,6 @@
 """Brand Intelligence -- impersonation discovery and analysis, as an API.
 
-    uvicorn backend.main:app --port 8000
+    uvicorn backend.main:app --port 8001
 
 Three surfaces, meant to be driven by another service (in any language --
 the OpenAPI spec at /openapi.json is complete enough to generate a client

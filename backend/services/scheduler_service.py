@@ -54,7 +54,10 @@ from typing import Any, Optional
 from backend.database.repositories import client_repository as clients_db
 from backend.database.repositories import coverage_repository as coverage_db
 from backend.database.repositories import schedule_repository as schedule_db
+from backend.config.settings import settings as _settings
 from backend.discovery.runner import discovery_runner
+from backend.extension.bridge import bridge as extension_bridge, extension_platforms
+from backend.extension.leases import chrome_leases
 from backend.services import schedule_math
 from backend.services.schedule_math import Schedule
 from backend.shared.logging import get_logger
@@ -225,8 +228,11 @@ class SchedulerEngine:
         self._lock = asyncio.Lock()
         self._run: Optional[dict] = None        # the live run document
         self._stopping = False
-        self._current_job_id = ""
-        self._cancel_sent_for = ""
+        # The jobs in flight: one, or one per Chrome profile when clients run
+        # side by side (see `_slots`).
+        self._current_jobs: set[str] = set()
+        self._cancel_sent: set[str] = set()
+        self._parallel = False
         self._last_flush = 0.0
         # CLAIMED THE MOMENT A FIRE IS ACCEPTED, before any await.
         #
@@ -521,8 +527,8 @@ class SchedulerEngine:
         if self._run:
             self._run["stopping"] = True
             await schedule_db.save_run(self._run["_id"], {"stopping": True})
-        if self._current_job_id:
-            await self._cancel_now(self._current_job_id)
+        for job_id in list(self._current_jobs):
+            await self._cancel_now(job_id)
         return True
 
     # ------------------------------------------------------------ the queue
@@ -530,13 +536,14 @@ class SchedulerEngine:
     async def _run_queue(self, run_id: str, entries: list[dict], trigger: str) -> None:
         async with self._lock:
             self._stopping = False
-            self._current_job_id = ""
-            self._cancel_sent_for = ""
+            self._current_jobs = set()
+            self._cancel_sent = set()
             self._last_flush = 0.0
             started = time.time()
             # `started_ts` is where every client's New tab begins for this
             # run -- first pass and gap-closing pass alike.
             self._run = {"_id": run_id, "entries": entries, "current_id": "",
+                         "current_ids": [],
                          "stopping": False, "trigger": trigger, "started_ts": started}
             self._findings = {}
             # Seeded so that every exit below -- including one this code
@@ -555,17 +562,12 @@ class SchedulerEngine:
                     log.info(f"scheduler: run {run_id} starts in {jitter_s / 60:.1f} min "
                              "(randomised so scheduled runs do not begin on the same minute)")
                     await self._sleep_interruptible(jitter_s)
-                for entry in entries:
-                    if self._stopping:
-                        break
+                async def first_pass(entry: dict) -> bool:
                     await self._run_entry(entry)
-                    await self._set_current("")
-                    if self._stopping:
-                        break
-                    # Only between clients, never after the last one --
-                    # and only after one that actually SWEPT.
-                    if entry is not entries[-1] and _swept(entry):
-                        await self._rest_between_clients()
+                    await self._clear_current(entry["client_id"])
+                    return _swept(entry)
+
+                await self._sweep_slots(entries, first_pass)
 
                 if not self._stopping:
                     await self._close_gaps(entries)
@@ -606,7 +608,9 @@ class SchedulerEngine:
                     log.error(f"scheduler: run alert not sent: {type(e).__name__}: {e}")
                 self._run = None
                 self._stopping = False
-                self._current_job_id = ""
+                self._current_jobs = set()
+                self._parallel = False
+                chrome_leases.hold_back = False
                 self._claimed = False
                 log.info(f"scheduler: run {run_id} finished -- {message}")
 
@@ -735,6 +739,10 @@ class SchedulerEngine:
                 # Reported ONCE for the whole run, not per client -- see
                 # `_run_queue`'s close-out.
                 notify_failures=False,
+                # The Chrome profile this client's slot leads with, and, when
+                # several clients run at once, pooled accounts one at a time.
+                **({"chrome_preferred": entry["chrome"]} if entry.get("chrome") else {}),
+                **({"serialize_pooled": True} if self._parallel else {}),
             )
         except Exception as e:                              # noqa: BLE001
             # Owed in full, and checked, so the gap-closing lap retries it.
@@ -744,7 +752,7 @@ class SchedulerEngine:
             return
 
         entry["job_id"] = job.id
-        self._current_job_id = job.id
+        self._current_jobs.add(job.id)
         entry["message"] = "sweeping…"
         await self._flush(force=True)
 
@@ -884,9 +892,8 @@ class SchedulerEngine:
         # followed by its own rest.
         if entries and _swept(entries[-1]):
             await self._rest_between_clients()
-        for entry in owing:
-            if self._stopping:
-                break
+
+        async def lap(entry: dict) -> bool:
             # THE FIRST PASS IS KEPT, NOT REPLACED. The lap only re-searches
             # the few owed cells, so its job's counts and per-platform
             # results describe those few searches -- written over the entry,
@@ -910,11 +917,10 @@ class SchedulerEngine:
                 await self._run_entry(entry, only_owed=True)
             finally:
                 lap_swept = self._finish_lap(entry, before)
-            await self._set_current("")
-            if self._stopping:
-                break
-            if entry is not owing[-1] and lap_swept:
-                await self._rest_between_clients()
+            await self._clear_current(entry["client_id"])
+            return lap_swept
+
+        await self._sweep_slots(owing, lap)
 
     @staticmethod
     def _finish_lap(entry: dict, before: dict) -> bool:
@@ -1058,15 +1064,15 @@ class SchedulerEngine:
             return OWED_UNKNOWN
 
     async def _cancel_now(self, job_id: str) -> None:
-        if not job_id or self._cancel_sent_for == job_id:
+        if not job_id or job_id in self._cancel_sent:
             return
-        self._cancel_sent_for = job_id
+        self._cancel_sent.add(job_id)
         try:
             await discovery_runner.cancel(job_id)
         except Exception as e:                              # noqa: BLE001
             # Clearing the marker lets the watch loop try again on its next
             # tick rather than assuming a cancel that never landed.
-            self._cancel_sent_for = ""
+            self._cancel_sent.discard(job_id)
             log.warning(f"scheduler: cancel of {job_id} failed: "
                         f"{type(e).__name__}: {e}")
 
@@ -1090,13 +1096,112 @@ class SchedulerEngine:
         entry["message"] = message
         entry["closing_gaps"] = False
         entry["finished_at"] = _now()
-        self._current_job_id = ""
+        self._current_jobs.discard(entry.get("job_id") or "")
         await self._flush(force=True)
 
     async def _set_current(self, client_id: str) -> None:
+        """Mark a client as sweeping now ("" clears them all). Several at
+        once when clients run side by side; `current_id` stays the first,
+        for readers that know only one."""
         if self._run is not None:
-            self._run["current_id"] = client_id
+            ids = self._run.setdefault("current_ids", [])
+            if not client_id:
+                ids.clear()
+            elif client_id not in ids:
+                ids.append(client_id)
+            self._run["current_id"] = ids[0] if ids else ""
         await self._flush(force=True)
+
+    async def _clear_current(self, client_id: str) -> None:
+        """This client's turn is over (the others carry on)."""
+        if self._run is not None:
+            ids = self._run.setdefault("current_ids", [])
+            if client_id in ids:
+                ids.remove(client_id)
+            self._run["current_id"] = ids[0] if ids else ""
+        await self._flush(force=True)
+
+    # ------------------------------------------------------- side by side
+
+    def _slots(self, count: int) -> list[str]:
+        """One slot per client that may run at once, named after the Chrome
+        profile it leads with. [""] = one slot: clients one after another,
+        exactly as before -- always the case unless platforms run through
+        the Chrome extension, because pooled accounts serve one client at a
+        time whatever this says."""
+        want = int(_settings.scheduler_parallel_clients or 0)
+        if want == 1 or count <= 1 or not extension_platforms():
+            return [""]
+        names = [c.name for c in extension_bridge.chromes()]
+        if want > 1:
+            names = names[:want]
+        names = names[:count]
+        return names if len(names) > 1 else [""]
+
+    async def _sweep_slots(self, entries: list[dict], turn) -> None:
+        """Every entry through `turn(entry) -> swept?`, one client per slot.
+
+        Each slot is a Chrome profile. It takes the next client whose HOME is
+        that profile (extension/leases.py), else whichever is next, so no slot
+        sits idle while clients wait. After a client that really searched, the
+        slot rests (`_rest_between_clients`) before its next one -- each
+        profile keeps the same pace it kept when clients ran one at a time.
+        Until a slot runs out of clients, no running client may borrow an
+        idle profile (`hold_back`): it is about to be some client's own, and
+        two clients must never share one, not even for a keyword."""
+        pending = list(entries)
+        slots = self._slots(len(pending))
+        self._parallel = len(slots) > 1
+        chrome_leases.hold_back = self._parallel
+        if self._parallel:
+            names = [c.name for c in extension_bridge.chromes()]
+            for e in pending:
+                chrome_leases.home_for(e["client_id"], names)
+            log.info(f"scheduler: {len(pending)} client(s), {len(slots)} at a time -- one "
+                     f"per Chrome profile ({', '.join(repr(n) for n in slots)})")
+
+        def next_for(slot: str) -> Optional[dict]:
+            if not pending:
+                return None
+            if slot:
+                homes = chrome_leases.homes()
+                for i, e in enumerate(pending):
+                    if homes.get(e["client_id"]) == slot:
+                        return pending.pop(i)
+                # None of its own left: help with the client its home slot
+                # would reach LAST, so the others keep their order.
+                return pending.pop()
+            return pending.pop(0)
+
+        async def worker(slot: str) -> None:
+            while not self._stopping:
+                entry = next_for(slot)
+                if entry is None:
+                    # This profile has nobody left to sweep: the clients still
+                    # running may borrow it to finish sooner.
+                    chrome_leases.hold_back = False
+                    return
+                if slot:
+                    entry["chrome"] = slot
+                swept = await turn(entry)
+                if self._stopping:
+                    return
+                # Only between clients, never after the last one -- and only
+                # after one that actually SWEPT.
+                if pending and swept:
+                    await self._rest_between_clients()
+
+        tasks = [asyncio.create_task(worker(slot)) for slot in slots]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            chrome_leases.hold_back = False
+            self._parallel = False
 
     async def _flush(self, *, force: bool = False) -> None:
         """Push the live run state to Mongo. Best effort -- see
@@ -1122,6 +1227,7 @@ class SchedulerEngine:
         await schedule_db.save_run(self._run["_id"], {
             "entries": self._run["entries"],
             "current_id": self._run.get("current_id", ""),
+            "current_ids": list(self._run.get("current_ids") or []),
             "stopping": self._stopping,
         })
 
@@ -1167,6 +1273,7 @@ class SchedulerEngine:
                 "status": schedule_db.RUN_RUNNING,
                 "entries": self._run["entries"],
                 "current_id": self._run.get("current_id", ""),
+                "current_ids": list(self._run.get("current_ids") or []),
                 "stopping": self._stopping,
             }
         else:

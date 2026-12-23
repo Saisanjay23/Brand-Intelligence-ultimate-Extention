@@ -320,12 +320,18 @@ def chrome_hand_over(session_item: dict) -> bool:
     it could not start). True when ANOTHER Chrome is still working, so the
     keyword goes back on the queue for it -- the way a pooled account hands
     over -- instead of the whole platform stopping. The last one standing
-    gets False: nobody is left, so the platform stops and the rest is owed."""
+    gets False: nobody is left, so the platform stops and the rest is owed.
+
+    "Nobody" includes the profiles this round was not using: `peers["spare"]`
+    (set by the lease, extension/leases.py) counts other connected profiles
+    not yet stopped on this platform -- one busy with another client
+    included, since the sweep waits for it to come free."""
     peers = session_item.get("peers")
     if not isinstance(peers, dict):
         return False
+    spare = int(peers.get("spare", 0) or 0)
     if peers.get("out_" + str(session_item.get("chrome"))):
-        return peers.get("alive", 0) > 0
+        return peers.get("alive", 0) > 0 or spare > 0
     peers["out_" + str(session_item.get("chrome"))] = True
     peers["alive"] = max(0, int(peers.get("alive", 1)) - 1)
-    return peers["alive"] > 0
+    return peers["alive"] > 0 or spare > 0

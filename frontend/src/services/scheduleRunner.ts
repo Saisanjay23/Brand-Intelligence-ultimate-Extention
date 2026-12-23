@@ -87,6 +87,9 @@ export interface ScheduleState {
   running: boolean;
   // client_id of the entry being swept right now, "" when idle.
   currentId: string;
+  // Every client being swept right now (several run side by side, one
+  // Chrome profile each). Includes currentId.
+  currentIds: string[];
   stopping: boolean;
   // False until the first successful read. The panel shows "loading"
   // rather than an empty queue, because an empty queue is a claim.
@@ -117,7 +120,7 @@ const DEFAULT_SCHEDULE: Schedule = {
 
 function emptyState(): ScheduleState {
   return {
-    entries: [], running: false, currentId: "", stopping: false,
+    entries: [], running: false, currentId: "", currentIds: [], stopping: false,
     loaded: false, error: "",
     schedule: DEFAULT_SCHEDULE,
     nextRunAt: null, upcoming: [], lastFiredAt: null,
@@ -313,6 +316,9 @@ async function readOnce(): Promise<void> {
       entries: deriveEntries(queue, s.queue_names || {}, s.run),
       running: s.running,
       currentId: s.run?.current_id || "",
+      currentIds: s.run?.current_ids?.length
+        ? s.run.current_ids
+        : (s.run?.current_id ? [s.run.current_id] : []),
       stopping: Boolean(s.run?.stopping),
       loaded: true,
       error: "",
@@ -413,7 +419,7 @@ export function enqueue(client: Client): void {
 // Removing the entry that is mid-sweep would leave its job running with
 // nothing tracking it, so that one is refused -- Stop first.
 export function dequeue(clientId: string): void {
-  if (state.currentId === clientId || refuseWhileRunning()) return;
+  if (state.currentIds.includes(clientId) || refuseWhileRunning()) return;
   void writeQueue(state.entries.map((e) => e.client_id).filter((id) => id !== clientId));
 }
 

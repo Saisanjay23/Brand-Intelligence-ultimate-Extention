@@ -77,6 +77,7 @@ from backend.shared.tasks import spawn
 from backend.stealth import levels as stealth_levels
 from backend.extension.bridge import bridge as extension_bridge, uses_extension
 from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
+from backend.extension.leases import chrome_leases, holder_for as _lease_holder
 from backend.extension import rhythm as chrome_rhythm
 
 log = get_logger("analysis.runner")
@@ -271,7 +272,7 @@ _MIN_STEP_TIMEOUT_S = 120.0
 # own Chrome through the Brand-Intel extension (backend/extension/), with that
 # Chrome's login -- no pooled account is claimed and no cookie is copied. One
 # worker, because there is one Chrome login. Mirrors discovery/runner.py.
-def _extension_item(chrome: str = "", peers: Optional[dict] = None) -> dict:
+def _extension_item(chrome: str = "", peers: Optional[dict] = None, holder: str = "") -> dict:
     """The stand-in an extension worker gets in place of a claimed session:
     NO id, so no pool call has anything to act on, and `extension` set so
     `_platform_worker` drives that Chrome. One per connected Chrome profile;
@@ -279,17 +280,28 @@ def _extension_item(chrome: str = "", peers: Optional[dict] = None) -> dict:
     chrome_hand_over)."""
     label = f"your Chrome {chrome!r} (extension)" if chrome else "your Chrome (extension)"
     return {"id": "", "identifier": label, "extension": True, "chrome": chrome,
-            "peers": peers if peers is not None else {"alive": 1}}
+            "holder": holder, "peers": peers if peers is not None else {"alive": 1}}
 
 
-def _chrome_items(peers: Optional[dict] = None) -> list[dict]:
-    """One worker item per connected Chrome that has not been stopped in
-    this run, all sharing `peers` (pass the same dict every round: a Chrome
-    marked out there is never handed work again)."""
+def _chrome_items(peers: Optional[dict] = None, names: Optional[list[str]] = None,
+                  holder: str = "") -> list[dict]:
+    """One worker item per Chrome in `names` (default: every connected one)
+    that has not been stopped in this run, all sharing `peers` (pass the
+    same dict every round: a Chrome marked out there is never handed work
+    again)."""
     peers = {} if peers is None else peers
-    chromes = [c for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    chromes = [c.name for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    if names is not None:
+        chromes = [n for n in chromes if n in set(names)]
     peers["alive"] = len(chromes)
-    return [_extension_item(c.name, peers) for c in chromes]
+    return [_extension_item(n, peers, holder) for n in chromes]
+
+
+def _analysis_holder(job: "AnalysisJob") -> str:
+    """The client this batch leases Chrome profiles for (extension/leases.py):
+    the same one its discovery uses. A batch of pasted URLs has no client and
+    gets a key of its own."""
+    return _lease_holder(job.org_id, job.id)
 
 
 def _chrome_budget_item(platform_id: str, chrome: str = "") -> dict:
@@ -1138,7 +1150,8 @@ class AnalysisRunner:
             # promptly rather than waiting for whichever platform happens
             # to be running.
             results = await asyncio.gather(
-                *(self._scrape_platform(job, pid, items) for pid, items in by_platform.items()),
+                *(self._scrape_platform_leased(job, pid, items)
+                  for pid, items in by_platform.items()),
                 return_exceptions=True,
             )
             for (pid, items), result in zip(by_platform.items(), results):
@@ -1342,6 +1355,14 @@ class AnalysisRunner:
                 f"no browser worker was spent on them")
         return settled
 
+    async def _scrape_platform_leased(self, job: "AnalysisJob", platform_id: str, items) -> Any:
+        """`_scrape_platform`, holding this client's Chrome profiles for the
+        platforms that run in Chrome (given back when its last one ends)."""
+        if not uses_extension(platform_id):
+            return await self._scrape_platform(job, platform_id, items)
+        async with chrome_leases.use(_analysis_holder(job)):
+            return await self._scrape_platform(job, platform_id, items)
+
     async def _scrape_platform(
         self, job: AnalysisJob, platform_id: str, items: list[AnalysisItem],
     ) -> None:
@@ -1425,7 +1446,10 @@ class AnalysisRunner:
         # handed work again in the next (see _chrome_items).
         chrome_peers: dict = {}
 
-        while (rounds < _MAX_CLAIM_ROUNDS and run.queue and not job.cancel.is_set()
+        chrome_last: list = [None, -1]
+        max_rounds = (3 * max(1, len(extension_bridge.chromes())) + 2
+                      if uses_extension(platform_id) else _MAX_CLAIM_ROUNDS)
+        while (rounds < max_rounds and run.queue and not job.cancel.is_set()
                and not run.hard_stop):
             rounds += 1
             if uses_extension(platform_id):
@@ -1433,11 +1457,30 @@ class AnalysisRunner:
                     run.hard_stop = _extension_not_connected(platform_id)
                     log.error(f"[{platform_id}] {run.hard_stop}")
                     break
-                plat, claimed = registry.get(platform_id), _chrome_items(chrome_peers)
+                holder = _analysis_holder(job)
+
+                def candidates() -> list[str]:
+                    return [c.name for c in extension_bridge.chromes()
+                            if not chrome_peers.get("out_" + c.name)]
+
+                leased = await chrome_leases.wait_take(
+                    holder, candidates,
+                    cancelled=lambda: job.cancel.is_set() or bool(run.hard_stop),
+                    on_wait=lambda msg: progress.__setitem__("current_step", msg))
+                chrome_peers["spare"] = len([n for n in candidates() if n not in leased])
+                plat, claimed = registry.get(platform_id), _chrome_items(
+                    chrome_peers, leased, holder)
+                names_now = sorted(i["chrome"] for i in claimed)
+                if claimed and names_now == chrome_last[0] and len(run.queue) >= chrome_last[1]:
+                    break          # the same profiles again with nothing done
+                chrome_last[:] = [names_now, len(run.queue)]
                 if not claimed and rounds > 1:
                     break          # every Chrome was stopped; the rest is named below
                 if not claimed:
-                    run.hard_stop = _extension_not_connected(platform_id)
+                    run.hard_stop = (
+                        _extension_not_connected(platform_id) if not extension_bridge.chromes()
+                        else "not analysed -- every Chrome profile stayed busy with other "
+                             f"clients for {settings.extension_chrome_wait_minutes:.0f} min")
                     break
                 names = ", ".join(repr(i["chrome"]) for i in claimed)
                 log.info(f"[{platform_id}] analysing in {len(claimed)} Chrome(s) through the "
@@ -1474,8 +1517,10 @@ class AnalysisRunner:
                 return_exceptions=True,
             )
             progress["workers"] = 0
+            # ...and no other profile left to fail over to (`spare`).
             every_chrome_failed = uses_extension(platform_id) and all(
-                isinstance(r, BaseException) for r in results)
+                isinstance(r, BaseException) for r in results) and not any(
+                not chrome_peers.get("out_" + c.name) for c in extension_bridge.chromes())
             for result in results:
                 if isinstance(result, BaseException):
                     # A worker's SETUP failed (its own session was unusable),
@@ -2065,6 +2110,14 @@ class AnalysisRunner:
                                 account_budget.next_reset(), daily_spent)
                             break
                         if not took or not run.queue:
+                            break
+                        if in_chrome and not chrome_leases.still_mine(
+                                str(session_item.get("holder") or ""),
+                                str(session_item.get("chrome") or "")):
+                            # Borrowed, and now another client's: the URLs left
+                            # stay queued for this client's own profile(s).
+                            log.info(f"{label}: handed to another client -- this "
+                                     "profile takes no more profiles here")
                             break
                         chunk = [run.queue.popleft()
                                  for _ in range(min(took, len(run.queue)))]

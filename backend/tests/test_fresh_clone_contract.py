@@ -226,3 +226,39 @@ class TestDocsMatchTheTestedPythons:
     def test_the_readme_does_not_claim_a_python_nobody_ran(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         assert "3.10 to 3.12" not in readme, "stale Python range in the README"
+
+
+class TestAFreshCloneUsesTheExtension:
+    """This repository is the extension copy, yet a clone with no .env used to
+    serve on 8000 with BROWSER_EXTENSION_PLATFORMS empty: the extension could
+    never connect (it dials 8001) and every platform fell back to pooled
+    accounts. It only worked on the one laptop whose own .env set both."""
+
+    def _clean_defaults(self, monkeypatch):
+        from backend.config.settings import Settings
+
+        for var in ("PORT", "BROWSER_EXTENSION_PLATFORMS"):
+            monkeypatch.delenv(var, raising=False)
+        return Settings(_env_file=None)
+
+    def test_no_env_routes_all_five_platforms_through_the_extension(self, monkeypatch):
+        defaults = self._clean_defaults(monkeypatch)
+        routed = {p.strip() for p in defaults.browser_extension_platforms.split(",")}
+        assert routed == {"twitter", "facebook", "instagram", "threads", "tiktok"}
+
+    def test_the_backend_listens_where_the_extension_dials(self, monkeypatch):
+        defaults = self._clean_defaults(monkeypatch)
+        js = (ROOT / "chrome-extension" / "backend-address.js").read_text(encoding="utf-8")
+        assert f'"ws://127.0.0.1:{defaults.port}/extension/ws"' in js
+
+    def test_run_py_serves_on_the_settings_port(self, monkeypatch):
+        from backend.config import settings as settings_module
+
+        monkeypatch.setattr(settings_module.settings, "port", 8123)
+        assert _run_module().default_port() == 8123
+
+    def test_an_empty_value_turns_the_extension_off(self, monkeypatch):
+        from backend.config.settings import Settings
+
+        monkeypatch.setenv("BROWSER_EXTENSION_PLATFORMS", "")
+        assert Settings(_env_file=None).browser_extension_platforms == ""

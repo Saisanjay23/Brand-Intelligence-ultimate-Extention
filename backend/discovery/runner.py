@@ -26,6 +26,7 @@ external client has one integration pattern to implement, not two.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -44,6 +45,7 @@ from backend.extension.bridge import bridge as extension_bridge
 from backend.extension.bridge import uses_extension
 from backend.extension.bridge import chrome_hand_over as _chrome_hand_over
 from backend.extension.session import ExtensionSession
+from backend.extension.leases import chrome_leases, holder_for as _lease_holder
 from backend.extension import rhythm as chrome_rhythm
 from backend.platforms.scan_options import idents
 from backend.database import storage_scope
@@ -353,25 +355,61 @@ def _discovery_vendor(platform_id: str) -> str:
 _EXTENSION_FATAL_STOPS = frozenset({"login", "checkpoint", "rate_limited"})
 
 
-def _extension_item(chrome: str = "", peers: Optional[dict] = None) -> dict:
+def _extension_item(chrome: str = "", peers: Optional[dict] = None, holder: str = "") -> dict:
     """The stand-in an extension worker gets in place of a claimed session:
     NO id (the pool is not involved -- the login lives in that Chrome) and
     `extension` set so `_keyword_worker` drives that Chrome instead of
-    launching a browser. One per connected Chrome profile (`chrome` names
-    it); `peers` is shared by all of them -- see `_chrome_hand_over`."""
+    launching a browser. One per Chrome profile this client may use
+    (`chrome` names it); `peers` is shared by all of them -- see
+    `_chrome_hand_over`. `holder` is the client the profile is leased to
+    (extension/leases.py), empty on the unleased path."""
     label = f"your Chrome {chrome!r} (extension)" if chrome else "your Chrome (extension)"
     return {"id": "", "identifier": label, "extension": True, "chrome": chrome,
-            "peers": peers if peers is not None else {"alive": 1}}
+            "holder": holder, "peers": peers if peers is not None else {"alive": 1}}
 
 
-def _chrome_items(peers: Optional[dict] = None) -> list[dict]:
-    """One worker item per connected Chrome that has not been stopped in
-    this run, all sharing `peers` (pass the same dict every round: a Chrome
-    marked out there is never handed work again)."""
+def _chrome_items(peers: Optional[dict] = None, names: Optional[list[str]] = None,
+                  holder: str = "") -> list[dict]:
+    """One worker item per Chrome in `names` (default: every connected one)
+    that has not been stopped in this run, all sharing `peers` (pass the
+    same dict every round: a Chrome marked out there is never handed work
+    again)."""
     peers = {} if peers is None else peers
-    chromes = [c for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    chromes = [c.name for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+    if names is not None:
+        chromes = [n for n in chromes if n in set(names)]
     peers["alive"] = len(chromes)
-    return [_extension_item(c.name, peers) for c in chromes]
+    return [_extension_item(n, peers, holder) for n in chromes]
+
+
+def _job_holder(job: "DiscoveryJob") -> str:
+    """Who this job leases Chrome profiles for: its client (a quick search,
+    which has none, gets a key of its own)."""
+    return f"~{job.id}" if job.quick_search_id else _lease_holder(job.group_id, job.id)
+
+
+async def _leased_chromes(job: "DiscoveryJob", run: "_PlatformSweepRun", peers: dict) -> list[str]:
+    """The Chrome profiles this client's sweep may use for this round (see
+    extension/leases.py): its own, waiting for one to come free when every
+    profile is busy with another client. `peers["spare"]` counts the
+    profiles it could still fail over to, so a logged-out profile hands its
+    keywords over instead of stopping the platform (bridge.chrome_hand_over)."""
+    holder = _job_holder(job)
+
+    def candidates() -> list[str]:
+        return [c.name for c in extension_bridge.chromes() if not peers.get("out_" + c.name)]
+
+    names = await chrome_leases.wait_take(
+        holder, candidates, preferred=job.chrome_preferred,
+        cancelled=lambda: job.cancel.is_set() or bool(run.hard_stop),
+        on_wait=lambda msg: setattr(run.prog, "note", msg))
+    peers["spare"] = len([n for n in candidates() if n not in names])
+    return names
+
+
+# One lock per pooled-account platform, taken by a sweep only when its job
+# asks (DiscoveryJob.serialize_pooled) -- see run_platform in `_run`.
+_POOLED_PLATFORM_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def _vendor_item(vendor: str) -> dict:
@@ -993,6 +1031,13 @@ class DiscoveryJob:
     # the parents they hang off.
     keyword_plan: list[kw_groups.KeywordPlan]
     quick_search_id: str = field(default="", kw_only=True)
+    # The Chrome profile this client's sweep should lead with (the
+    # Scheduler's slot for it), else its home profile -- extension/leases.py.
+    chrome_preferred: str = field(default="", kw_only=True)
+    # Pooled-account platforms wait for one another across jobs: set by the
+    # Scheduler when it runs several clients at once (only the Chrome
+    # platforms, one profile per client, run side by side).
+    serialize_pooled: bool = field(default=False, kw_only=True)
     # The tabs each platform will actually sweep for THIS client, resolved
     # once in `start` from its `facebook_tabs` setting. Held on the job
     # rather than re-read per platform so the progress totals and the sweep
@@ -1563,6 +1608,8 @@ class DiscoveryRunner:
         new_window_since: Optional[float] = None,
         notify_failures: bool = True,
         durable_id: Optional[str] = None,
+        chrome_preferred: str = "",
+        serialize_pooled: bool = False,
     ) -> tuple[DiscoveryJob, dict[str, str]]:
         # Deduped WITHIN each type, independently -- these are two
         # separately-curated lists (executive/person names vs brand/domain
@@ -1597,6 +1644,8 @@ class DiscoveryRunner:
             only_owed=only_owed,
             new_window_ts=new_window_since,
             notify_failures=notify_failures,
+            chrome_preferred=chrome_preferred,
+            serialize_pooled=serialize_pooled,
         )
         for pid in ready:
             tabs = job.tabs[pid]
@@ -1714,8 +1763,24 @@ class DiscoveryRunner:
             # normal path -- something escaping it is logged rather than
             # silently dropped by gather.
             async def run_platform(pid: str) -> None:
-                await self._sweep_platform(job, pid, max_results, max_seconds,
-                                           platform_limits_individual, platform_limits_domain, platform_tab_limits)
+                async with contextlib.AsyncExitStack() as scope:
+                    if uses_extension(pid):
+                        # This client's Chrome profiles, shared by all its
+                        # platforms, given back when the last one finishes.
+                        await scope.enter_async_context(chrome_leases.use(
+                            _job_holder(job)))
+                    elif job.serialize_pooled and not _discovery_vendor(pid):
+                        # Several clients at once (the Scheduler): the pooled
+                        # accounts still serve one client at a time.
+                        lock = _POOLED_PLATFORM_LOCKS.setdefault(pid, asyncio.Lock())
+                        if lock.locked():
+                            job.platforms[pid].note = (
+                                "waiting -- another client is using these accounts")
+                        await scope.enter_async_context(lock)
+                        job.platforms[pid].note = ""
+                    await self._sweep_platform(job, pid, max_results, max_seconds,
+                                               platform_limits_individual, platform_limits_domain,
+                                               platform_tab_limits)
                 if job.durable and job.platforms[pid].status in {"failed", "partial"}:
                     # A finished platform may have deliberately abandoned work
                     # because of a budget or session failure. Persist that end
@@ -1993,10 +2058,13 @@ class DiscoveryRunner:
         # the most it can take; a Chrome marked out in `chrome_peers` never
         # gets work again in this run.
         chrome_peers: dict = {}
+        chrome_last: list = [None, -1]
         if vendor:
             max_rounds = 1
         elif in_chrome:
-            max_rounds = max(1, len(extension_bridge.chromes()))
+            # One per profile, plus a round each for a profile handed back to
+            # the client that owns it and for a failover after a logout.
+            max_rounds = 3 * max(1, len(extension_bridge.chromes())) + 2
         else:
             max_rounds = await _claim_rounds_for(platform_id)
 
@@ -2005,14 +2073,29 @@ class DiscoveryRunner:
                 rounds += 1
                 try:
                     if in_chrome:
-                        plat_obj, claimed = registry.get(platform_id), _chrome_items(chrome_peers)
+                        leased = await _leased_chromes(job, run, chrome_peers)
+                        plat_obj = registry.get(platform_id)
+                        claimed = _chrome_items(chrome_peers, leased, _job_holder(job))
+                        # THE SAME PROFILES AGAIN WITH NOTHING DONE (a profile
+                        # resting outside its hours): asking again cannot help.
+                        names_now = sorted(i["chrome"] for i in claimed)
+                        if claimed and names_now == chrome_last[0] and len(run.queue) >= chrome_last[1]:
+                            break
+                        chrome_last[:] = [names_now, len(run.queue)]
                         if not claimed and rounds > 1:
+                            if not job.cancel.is_set() and extension_bridge.chromes():
+                                run.budget_note = run.budget_note or (
+                                    "no Chrome profile was free to take these keywords over "
+                                    f"(waited {settings.extension_chrome_wait_minutes:.0f} min)")
                             break
                         if not claimed:
                             raise RuntimeError(
-                                "set to run in your Chrome, but no Chrome with the "
-                                "Brand-Intel extension is connected -- open Chrome and "
-                                "check the extension shows ON")
+                                "set to run in your Chrome, but no Chrome profile with the "
+                                "Brand-Intel extension was free -- open Chrome and check the "
+                                "extension shows ON"
+                                if not extension_bridge.chromes() else
+                                "set to run in your Chrome, but every Chrome profile stayed busy "
+                                f"with other clients for {settings.extension_chrome_wait_minutes:.0f} min")
                         names = ", ".join(repr(i["chrome"]) for i in claimed)
                         log.info(
                             f"[{platform_id}] searching in {len(claimed)} Chrome(s) through "
@@ -3206,6 +3289,15 @@ class DiscoveryRunner:
                         if not took_slot:
                             break
                         if not run.queue:
+                            break
+                        if in_chrome and not chrome_leases.still_mine(
+                                str(session_item.get("holder") or ""),
+                                str(session_item.get("chrome") or "")):
+                            # BORROWED, AND NOW ANOTHER CLIENT'S. Nothing in
+                            # hand: the keywords left stay queued for this
+                            # client's own profile(s).
+                            log.info(f"{label}: handed to another client -- this "
+                                     "profile takes no more keywords here")
                             break
                         item = run.queue.popleft()
                         item.attempts += 1

@@ -132,7 +132,7 @@ To inspect authenticated search pages and profile telemetry without triggering p
    ├── instagram.json     # Requires sessionid and csrftoken
    └── telegram.session   # Telethon SQLite binary session
    ```
-3. Alternatively, upload and manage sessions dynamically via the web dashboard at `http://127.0.0.1:8000/sessions`.
+3. Alternatively, upload and manage sessions dynamically via the web dashboard at `http://127.0.0.1:8001/sessions`.
 
 ---
 
@@ -172,17 +172,19 @@ To refresh the pins after a deliberate upgrade: make a clean virtual environment
 `python run.py` serves both the FastAPI REST backend and the compiled React production SPA on a single unified port:
 
 ```bash
-# Production mode (serves API + UI on http://127.0.0.1:8000)
+# Production mode (serves API + UI on http://127.0.0.1:8001)
 python run.py
 
-# Development mode (FastAPI on :8000 + Vite HMR on :5173)
+# Development mode (FastAPI on :8001 + Vite HMR on :5173)
 python run.py --dev
 
 # Custom port
 python run.py --port 9000
 ```
 
-Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
+Interactive OpenAPI documentation is available at `http://127.0.0.1:8001/docs`.
+
+The Chrome extension is on by default for X, Facebook, Instagram, Threads and TikTok: load `chrome-extension/` unpacked in Chrome and pair it with the token from `python -m backend.extension.token`. The startup banner and `python run.py --check` print the exact steps; [chrome-extension/README.md](chrome-extension/README.md) has the full guide.
 
 ### Scheduler pacing (keeping the accounts safe)
 

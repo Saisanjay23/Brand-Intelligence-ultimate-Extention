@@ -81,6 +81,9 @@ export interface SchedulerRun {
   message: string;
   entries: RunEntry[];
   current_id: string;
+  // Every client sweeping right now: several when clients run side by side,
+  // one Chrome profile each. Absent from runs saved before that existed.
+  current_ids?: string[];
   stopping: boolean;
   started_at: string | null;
   finished_at: string | null;
